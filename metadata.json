@@ -1,0 +1,6 @@
+{
+  "name": "English Opening Database",
+  "description": "Base de datos interactiva de estudio de la Apertura Inglesa con importador PGN sin pérdida, árbol jerárquico de variantes y atribución por libro, volumen, capítulo y página.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

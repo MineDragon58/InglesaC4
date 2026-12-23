@@ -1,0 +1,414 @@
+export interface BookSource {
+  id: string;
+  shortLabel: string; // e.g., "Vol. 1", "Vol. 2", "Vol. 3", "Prueba"
+  title: string;
+  author: string;
+  volume: string;
+  subtitle?: string;
+  accentColor: string; // muted color hex used strictly paired with text label
+  isDemo?: boolean;
+  isBuiltinMarin?: boolean;
+}
+
+export interface Provenance {
+  sourceId: string;
+  chapter: string;
+  page: string;
+  section?: string;
+  gameTitle?: string;
+  importedAt: string;
+  pgnHeaders: Record<string, string>;
+}
+
+export interface VariationNode {
+  id: string;
+  parentId: string | null;
+  lineId: string;
+  sourceId: string;
+  san: string;
+  uci: string;
+  from: string;
+  to: string;
+  promotion?: string;
+  fenBefore: string; // normalized 4-field FEN (transposition key)
+  fenAfter: string;  // normalized 4-field FEN
+  fullFenAfter: string;
+  ply: number;
+  moveNumber: number;
+  turn: 'w' | 'b';
+  nags: string[];
+  commentBefore: string[];
+  commentAfter: string[];
+  children: VariationNode[]; // children[0] = main continuation; children[1..] = RAV subvariations
+  isMainLineOfParent: boolean;
+  chapterOverride?: string;
+  pageOverride?: string;
+  sectionOverride?: string;
+}
+
+export type LineReviewStatus = 'verified' | 'pending_review';
+
+export type ParseWarningCategory =
+  | 'illegal_move'
+  | 'invalid_fen'
+  | 'unclosed_comment'
+  | 'unclosed_variation'
+  | 'unexpected_close_paren'
+  | 'empty_variation'
+  | 'invalid_nag'
+  | 'orphan_comment'
+  | 'duplicate_node'
+  | 'broken_parent'
+  | 'fen_mismatch'
+  | 'empty_game'
+  | 'unexpected_result'
+  | 'unknown_token';
+
+export interface ImportedLine {
+  id: string;
+  sourceId: string;
+  title: string;
+  startingFen: string; // full FEN
+  normalizedStartingFen: string;
+  rootComments: string[];
+  rootNodes: VariationNode[]; // rootNodes[0] = main first move; rootNodes[1..] = alternative first moves
+  result: string;
+  headers: Record<string, string>;
+  provenance: Provenance;
+  rawPgn: string;
+  stats: LineStats;
+  reviewStatus?: LineReviewStatus;
+  integrityIssues?: ParseWarning[];
+}
+
+export interface LineStats {
+  totalMoves: number;
+  totalVariations: number; // number of non-empty RAV variation branches
+  maxDepth: number;        // max nested variation depth (0 = main line only)
+  totalComments: number;
+  totalNags: number;
+}
+
+export interface ParseWarning {
+  gameIndex: number;
+  severity: 'error' | 'warning';
+  category: ParseWarningCategory;
+  message: string;
+  token?: string;
+}
+
+export interface IntegrityReport {
+  status: LineReviewStatus;
+  needsReview: boolean;
+  totalGames: number;
+  totalMoves: number;
+  totalVariations: number;
+  maxDepth: number;
+  illegalMoves: number;
+  warningsCount: number;
+  errorsCount: number;
+  duplicateNodes: number;
+  commentsPreserved: number;
+  nagsPreserved: number;
+  invalidFens: number;
+  structuralIssues: number;
+  issues: ParseWarning[];
+}
+
+export interface PgnParseResult {
+  lines: ImportedLine[];
+  warnings: ParseWarning[];
+  totalMoves: number;
+  totalVariations: number;
+  maxDepth: number;
+  totalComments: number;
+  totalNags: number;
+  integrityReport: IntegrityReport;
+}
+
+export interface ContinuationEntry {
+  node: VariationNode;
+  line: ImportedLine;
+  source: BookSource;
+  effectiveChapter: string;
+  effectivePage: string;
+  effectiveSection?: string;
+}
+
+export interface ContinuationGroup {
+  san: string;
+  uci: string;
+  from: string;
+  to: string;
+  promotion?: string;
+  fenAfter: string;
+  entries: ContinuationEntry[];
+  sourceIds: string[];
+  hasComments: boolean;
+  isTranspositionTarget: boolean;
+  nags: string[];
+}
+
+export interface PositionEntry {
+  node: VariationNode | null; // null if this is the starting root of an imported line
+  line: ImportedLine;
+  source: BookSource;
+  effectiveChapter: string;
+  effectivePage: string;
+  effectiveSection?: string;
+  isRootComment?: boolean;
+  comments: string[];
+}
+
+export interface PositionRecord {
+  normalizedFen: string;
+  isDocumented: boolean;
+  arrivingEntries: PositionEntry[];
+  continuations: ContinuationGroup[];
+  sourceIds: string[];
+  isTransposition: boolean;
+  distinctMoveOrders: number;
+}
+
+export interface DatabaseState {
+  version: number;
+  sources: BookSource[];
+  lines: ImportedLine[];
+  chapters?: ChapterRecord[];
+  bookMeta?: Record<string, BookProcessingMeta>;
+}
+
+export type DocumentFormat = 'pdf_text' | 'pdf_scanned' | 'epub' | 'manual_text' | 'unknown';
+
+export type BookProcessingStatus =
+  | 'empty'
+  | 'pending'
+  | 'processing'
+  | 'pending_review'
+  | 'verified'
+  | 'error';
+
+export type ChapterProcessingStatus =
+  | 'pending'
+  | 'extracted'
+  | 'converted'
+  | 'pending_review'
+  | 'verified';
+
+export interface BookProcessingMeta {
+  status: BookProcessingStatus;
+  documentFileName?: string;
+  documentFormat?: DocumentFormat;
+  totalPages?: number;
+  textPagesCount?: number;
+  scannedPagesCount?: number;
+  lastProcessedAt?: string;
+  lastError?: string;
+}
+
+export type ExtractedSegmentKind =
+  | 'heading'
+  | 'explanatory_text'
+  | 'move_sequence'
+  | 'variation'
+  | 'diagram'
+  | 'caption'
+  | 'ambiguous';
+
+export interface PdfTextRun {
+  text: string;
+  fontName: string;
+  fontFamily?: string;
+  fontSize: number;
+  x: number;
+  y: number;
+  width: number;
+  isFigurineFont: boolean;
+  hasInvalidGlyph: boolean;
+}
+
+export interface PdfRawTextItem {
+  index: number;
+  str: string;
+  charCodesHex: string[];
+  fontName: string;
+  fontFamily?: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  hasEOL: boolean;
+  isFigurineFont: boolean;
+  hasInvalidGlyph: boolean;
+  lineIndex: number | null;
+  status: 'kept' | 'whitespace' | 'empty' | 'margin_marker' | 'recovered';
+  note?: string;
+}
+
+export interface PdfExtractionAudit {
+  rawItemCount: number;
+  nonEmptyItemCount: number;
+  reconstructedLineCount: number;
+  whitespaceOnlyItemCount: number;
+  emptyItemCount: number;
+  marginMarkerCount: number;
+  marginMarkers: Array<{
+    text: string;
+    y: number;
+    xMin: number;
+    xMax: number;
+    reason: string;
+  }>;
+  missingTokens: string[];
+  recoveredBlocksCount: number;
+  pageHasTextBelowOcrThreshold: boolean;
+  ocrThreshold: number;
+}
+
+export interface PdfExtractedLine {
+  text: string;
+  y: number;
+  yMin?: number;
+  yMax?: number;
+  xMin: number;
+  xMax: number;
+  fontSize: number;
+  fontNames: string[];
+  isBold: boolean;
+  isInTopMargin: boolean;
+  isInBottomMargin: boolean;
+  hasFigurineFont: boolean;
+  hasInvalidGlyph: boolean;
+  lineIndex?: number;
+  sourceItemIndices?: number[];
+  runs: PdfTextRun[];
+}
+
+export interface PdfFontStat {
+  fontName: string;
+  fontFamily?: string;
+  isFigurine: boolean;
+  hasInvalidGlyphs: boolean;
+  count: number;
+}
+
+export interface ExtractedSegment {
+  id: string;
+  kind: ExtractedSegmentKind;
+  rawText: string;
+  pageNumber: number; // physical PDF page number (kept for compatibility)
+  pdfPageNumber: number;
+  printedPageNumber: string | null;
+  orderIndex: number;
+  reason?: string;
+  imageDataUrl?: string;
+  fenCandidate?: string;
+  fontNames?: string[];
+  unresolvedGlyphs?: string[];
+  hasFigurineFont?: boolean;
+  nestingDepth?: number;
+  isRunningHeader?: boolean;
+  sourceBounds?: { xMin: number; xMax: number; yMin: number; yMax: number };
+  sourceLineIndices?: number[];
+  sourceItemIndices?: number[];
+}
+
+export interface ExtractedImageAsset {
+  id: string;
+  alt: string;
+  dataUrl: string;
+}
+
+export interface ExtractedPage {
+  pageNumber: number; // physical PDF page number
+  pdfPageNumber: number;
+  printedPageNumber: string | null;
+  rawText: string;
+  charCount: number;
+  hasImages: boolean;
+  imageCount: number;
+  needsOcr: boolean;
+  epubHref?: string;
+  title?: string;
+  embeddedImages?: ExtractedImageAsset[];
+  fontInventory?: PdfFontStat[];
+  unresolvedGlyphCount?: number;
+  medianFontSize?: number;
+  pageHeight?: number;
+  rawItems?: PdfRawTextItem[];
+  reconstructedLines?: Array<{
+    lineIndex: number;
+    text: string;
+    y: number;
+    yMin: number;
+    yMax: number;
+    xMin: number;
+    xMax: number;
+    fontNames: string[];
+    sourceItemIndices: number[];
+    isInTopMargin: boolean;
+    isInBottomMargin: boolean;
+  }>;
+  extractionAudit?: PdfExtractionAudit;
+  segments: ExtractedSegment[];
+}
+
+export interface ExtractionStats {
+  pagesProcessed: number;
+  textBlocks: number;
+  explanatoryBlocks: number;
+  headingBlocks: number;
+  captionBlocks: number;
+  moveSequences: number;
+  variations: number;
+  diagrams: number;
+  ambiguousFragments: number;
+  ocrPendingPages: number;
+  printedPagesDetected: number;
+  pagesWithGlyphIssues: number;
+}
+
+export interface ChapterRecord {
+  id: string;
+  bookId: string;
+  number: string;
+  title: string;
+  startPage: number; // physical start page
+  endPage: number;   // physical end page
+  printedStartPage?: string | null;
+  printedEndPage?: string | null;
+  status: ChapterProcessingStatus;
+  sourceFormat: DocumentFormat;
+  sourceFileName?: string;
+  detectedDiagrams: number;
+  extractedMovesCount: number;
+  unparsedItemsCount: number;
+  ocrPendingPagesCount: number;
+  extractionStats?: ExtractionStats;
+  extractionReviewed?: boolean;
+  pages: ExtractedPage[];
+  convertedPgn: string;
+  mainlineSelections?: Record<string, string>;
+  validationReport?: IntegrityReport;
+  manualNotes?: string;
+  importedLineIds: string[];
+  updatedAt: string;
+}
+
+export interface PathStep {
+  san: string;
+  uci: string;
+  from: string;
+  to: string;
+  promotion?: string;
+  fenBefore: string;
+  fenAfter: string;
+  fullFenAfter: string;
+  ply: number;
+  moveNumber: number;
+  turn: 'w' | 'b';
+  nodeId?: string;
+  isDocumented: boolean;
+}
+
+export type AppView = 'study' | 'library' | 'sources' | 'import';
