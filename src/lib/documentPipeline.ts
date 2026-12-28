@@ -34,6 +34,8 @@ export interface DocumentInspectionResult {
   scannedPagesCount: number;
   ocrRequired: boolean;
   pagesWithGlyphIssues: number;
+  hasFigurineFonts?: boolean;
+  hasGlyphOrFigurineIssues?: boolean;
   pages: ExtractedPage[];
   pdfBuffer?: ArrayBuffer;
   epubChaptersList?: Array<{ index: number; title: string; href: string }>;
@@ -266,13 +268,19 @@ async function inspectPdfFile(
       ? ` Atención: ${pagesWithGlyphIssues} página(s) contienen símbolos figurativos o glifos sin decodificar conservados para revisión manual.`
       : '';
 
+  const hasFigurineFonts = pages.some((pg) =>
+    (pg.fontInventory ?? []).some((f) => f.isFigurine || f.hasInvalidGlyphs)
+  );
+  const hasGlyphOrFigurineIssues =
+    hasFigurineFonts || pagesWithGlyphIssues > 0 || scannedPagesCount > 0;
+
   return {
     fileName: file.name,
     fileSize: file.size,
     format,
     formatLabel: getDocumentFormatLabel(format),
     formatDescription: isMostlyScanned
-      ? `Se detectaron ${scannedPagesCount} de ${pageLimit} páginas sin texto seleccionable suficiente. Se requiere OCR antes de extraer variantes.`
+      ? `Se detectaron ${scannedPagesCount} de ${pageLimit} páginas sin texto seleccionable suficiente. Se recomienda usar Visión o OCR antes de extraer variantes.`
       : scannedPagesCount > 0
         ? `PDF mixto: ${textPagesCount} páginas con texto seleccionable y ${scannedPagesCount} páginas que requieren OCR.${glyphNote}`
         : `PDF con texto seleccionable en las ${textPagesCount} páginas analizadas.${glyphNote}`,
@@ -283,6 +291,8 @@ async function inspectPdfFile(
     scannedPagesCount,
     ocrRequired: scannedPagesCount > 0,
     pagesWithGlyphIssues,
+    hasFigurineFonts,
+    hasGlyphOrFigurineIssues,
     pages,
     pdfBuffer: buffer,
   };
@@ -498,4 +508,362 @@ export async function renderPdfPageToCanvas(
     canvas,
     viewport,
   }).promise;
+}
+
+export interface VisionBatchLogEntry {
+  batchNumber: number;
+  pageNumbers: number[];
+  pageLabel: string;
+  model?: string;
+  durationMs: number;
+  error?: string;
+  message: string;
+}
+
+export interface VisionPageResult {
+  pageNumber: number;
+  pgnText: string;
+  error?: string;
+}
+
+export interface VisionTranscriptionBatchResult {
+  pages: VisionPageResult[];
+  combinedPgn: string;
+  failedPages: VisionPageResult[];
+  succeededCount: number;
+  batchLogs: VisionBatchLogEntry[];
+}
+
+function escapePgnHeaderValue(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+/**
+ * Renders a single PDF page to an offscreen <canvas> (default scale: 1.4, JPEG quality: 0.75)
+ * and encodes it as raw base64 (without the data URL prefix).
+ */
+export async function renderPdfPageToBase64(
+  pdfDoc: pdfjsLib.PDFDocumentProxy,
+  pageNumber: number,
+  options?: {
+    scale?: number;
+    mimeType?: 'image/jpeg' | 'image/png';
+    quality?: number;
+  }
+): Promise<{ base64: string; mimeType: 'image/jpeg' | 'image/png' }> {
+  const scale = options?.scale ?? 1.4;
+  const mimeType = options?.mimeType ?? 'image/jpeg';
+  const quality = options?.quality ?? 0.75;
+
+  const clamped = Math.max(1, Math.min(pdfDoc.numPages, pageNumber));
+  const page = await pdfDoc.getPage(clamped);
+  const canvas = document.createElement('canvas');
+
+  try {
+    const viewport = page.getViewport({ scale });
+    canvas.width = Math.floor(viewport.width);
+    canvas.height = Math.floor(viewport.height);
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('No se pudo inicializar el lienzo <canvas> para renderizar la página PDF.');
+    }
+
+    // Paint white background so transparent PDFs render crisply for JPEG/Vision
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    await page.render({
+      canvasContext: ctx,
+      canvas,
+      viewport,
+    }).promise;
+
+    const dataUrl =
+      mimeType === 'image/jpeg'
+        ? canvas.toDataURL('image/jpeg', quality)
+        : canvas.toDataURL('image/png');
+
+    const commaIdx = dataUrl.indexOf(',');
+    const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+
+    return { base64, mimeType };
+  } finally {
+    // Release canvas backing store and PDF page caches immediately on multi-page scans
+    canvas.width = 0;
+    canvas.height = 0;
+    page.cleanup();
+  }
+}
+
+const DEFAULT_VISION_BATCH_SIZE = 4;
+const DEFAULT_INTER_BATCH_DELAY_MS = 0;
+
+function chunkConsecutivePages(pageNumbers: number[], maxBatchSize: number): number[][] {
+  const safeMax = Math.max(1, Math.min(5, Math.floor(maxBatchSize) || DEFAULT_VISION_BATCH_SIZE));
+  if (pageNumbers.length === 0) return [];
+  const batchCount = Math.ceil(pageNumbers.length / safeMax);
+  const baseSize = Math.floor(pageNumbers.length / batchCount);
+  const remainder = pageNumbers.length % batchCount;
+
+  const chunks: number[][] = [];
+  let cursor = 0;
+  for (let i = 0; i < batchCount; i++) {
+    const size = baseSize + (i < remainder ? 1 : 0);
+    chunks.push(pageNumbers.slice(cursor, cursor + size));
+    cursor += size;
+  }
+  return chunks;
+}
+
+/**
+ * Transcribes selected PDF pages purely from their rendered images
+ * (default scale: 1.4, JPEG quality: 0.75) via our server-side Gemini Vision endpoint
+ * (/api/vision/transcribe-page), sending consecutive pages sequentially in balanced
+ * batches (up to 5 pages) with no artificial pause between batches.
+ * Hidden PDF OCR text is NEVER sent.
+ */
+export async function transcribePdfPagesWithVision(
+  pdfBuffer: ArrayBuffer,
+  pageNumbers: number[],
+  options?: {
+    scale?: number;
+    quality?: number;
+    mimeType?: 'image/jpeg' | 'image/png';
+    batchSize?: number;
+    interBatchDelayMs?: number;
+    bookTitle?: string;
+    bookVolume?: string;
+    bookAuthor?: string;
+    chapterNumber?: string;
+    chapterTitle?: string;
+    sourceFileName?: string;
+    onProgress?: (completed: number, total: number, currentPage: number) => void;
+    onBatchLog?: (entry: VisionBatchLogEntry) => void;
+  }
+): Promise<VisionTranscriptionBatchResult> {
+  const effectiveScale = options?.scale ?? 1.4;
+  const effectiveQuality = options?.quality ?? 0.75;
+  const effectiveMimeType = options?.mimeType ?? 'image/jpeg';
+  const effectiveBatchSize = options?.batchSize ?? DEFAULT_VISION_BATCH_SIZE;
+
+  const dataCopy = pdfBuffer.slice(0);
+  const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(dataCopy) });
+  const pdfDoc = await loadingTask.promise;
+
+  const batches = chunkConsecutivePages(pageNumbers, effectiveBatchSize);
+  const interBatchDelayMs = options?.interBatchDelayMs ?? DEFAULT_INTER_BATCH_DELAY_MS;
+  const results: VisionPageResult[] = [];
+  const bodyChunks: string[] = [];
+  const batchLogs: VisionBatchLogEntry[] = [];
+  const total = pageNumbers.length;
+  let completed = 0;
+  let succeededCount = 0;
+
+  try {
+    for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
+      const batchPages = batches[batchIdx];
+      const batchNumber = batchIdx + 1;
+      const shortRangeLabel =
+        batchPages.length === 1
+          ? `p. ${batchPages[0]}`
+          : `pp. ${batchPages[0]}–${batchPages[batchPages.length - 1]}`;
+      const batchLabel = `PDF ${shortRangeLabel}`;
+      options?.onProgress?.(completed, total, batchPages[0]);
+
+      if (batchIdx > 0 && interBatchDelayMs > 0) {
+        console.info(
+          `[Vision] Pausa opcional entre lotes (${interBatchDelayMs} ms) antes del lote ${batchNumber}`
+        );
+        await new Promise((resolve) => setTimeout(resolve, interBatchDelayMs));
+      }
+
+      const renderedPages: Array<{
+        imageBase64: string;
+        mimeType: 'image/jpeg' | 'image/png';
+        pageNumber: number;
+      }> = [];
+
+      const tBatchStart = performance.now();
+      try {
+        const tRenderStart = performance.now();
+        for (const pageNumber of batchPages) {
+          const { base64, mimeType } = await renderPdfPageToBase64(pdfDoc, pageNumber, {
+            scale: effectiveScale,
+            quality: effectiveQuality,
+            mimeType: effectiveMimeType,
+          });
+          renderedPages.push({
+            imageBase64: base64,
+            mimeType,
+            pageNumber,
+          });
+        }
+        console.info(
+          `[Vision] Render PDF -> JPEG: ${Math.round(performance.now() - tRenderStart)} ms (lote ${batchNumber}, ${batchPages.length} pág., scale ${effectiveScale}, q=${effectiveQuality})`
+        );
+
+        const tApiStart = performance.now();
+        const response = await fetch('/api/vision/transcribe-page', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            pages: renderedPages,
+            bookTitle: options?.bookTitle,
+            chapterTitle: options?.chapterTitle,
+          }),
+        });
+
+        const payload = (await response.json().catch(() => ({}))) as {
+          pgnText?: string;
+          error?: string;
+          model?: string;
+          durationMs?: number;
+        };
+        const apiRoundTripMs = Math.round(performance.now() - tApiStart);
+        console.info(
+          `[Vision] Llamada API (lote ${batchNumber}): ${apiRoundTripMs} ms`
+        );
+
+        if (!response.ok) {
+          const errMsg =
+            payload.error ||
+            `Error del servidor (${response.status}) al transcribir ${batchLabel}.`;
+          const failEntry: VisionBatchLogEntry = {
+            batchNumber,
+            pageNumbers: batchPages,
+            pageLabel: shortRangeLabel,
+            durationMs: Math.round(performance.now() - tBatchStart),
+            error: errMsg,
+            message: `[Vision] Lote ${batchNumber} (${shortRangeLabel}) falló en ${apiRoundTripMs} ms: ${errMsg}`,
+          };
+          console.warn(failEntry.message);
+          batchLogs.push(failEntry);
+          options?.onBatchLog?.(failEntry);
+
+          for (const pageNumber of batchPages) {
+            results.push({
+              pageNumber,
+              pgnText: '',
+              error: errMsg,
+            });
+          }
+          bodyChunks.push(`{[%page ${batchLabel}] Pendiente de reintentar: ${errMsg.replace(/[{}]/g, '')}}`);
+        } else {
+          const effectiveDuration = payload.durationMs ?? apiRoundTripMs;
+          const okEntry: VisionBatchLogEntry = {
+            batchNumber,
+            pageNumbers: batchPages,
+            pageLabel: shortRangeLabel,
+            model: payload.model,
+            durationMs: effectiveDuration,
+            message: `[Vision] Lote ${batchNumber} (${shortRangeLabel}) procesado con Gemini en ${effectiveDuration} ms`,
+          };
+          console.info(okEntry.message);
+          batchLogs.push(okEntry);
+          options?.onBatchLog?.(okEntry);
+
+          const pgnText = (payload.pgnText ?? '').trim();
+          batchPages.forEach((pageNumber, idx) => {
+            results.push({
+              pageNumber,
+              pgnText: idx === 0 ? pgnText : '',
+            });
+          });
+          if (pgnText) {
+            succeededCount += batchPages.length;
+            const startsWithHeader = /^\[\s*[A-Za-z0-9_]+\s+"(?:\\.|[^"\\])*"\s*\]/.test(pgnText);
+            const hasPageMarker = /\{\[%page\s+PDF\s+p\./i.test(pgnText);
+            // Never wrap or prefix PGN header blocks with {...} comments so splitPgnGames detects every game.
+            const normalizedChunk =
+              startsWithHeader || hasPageMarker
+                ? pgnText
+                : `{[%page ${batchLabel}]}\n${pgnText}`;
+            bodyChunks.push(normalizedChunk);
+          }
+        }
+      } catch (err) {
+        const errMsg =
+          err instanceof Error
+            ? err.message
+            : `Error de red al transcribir ${batchLabel}.`;
+        const errEntry: VisionBatchLogEntry = {
+          batchNumber,
+          pageNumbers: batchPages,
+          pageLabel: shortRangeLabel,
+          durationMs: Math.round(performance.now() - tBatchStart),
+          error: errMsg,
+          message: `[Vision] Lote ${batchNumber} (${shortRangeLabel}) error de red: ${errMsg}`,
+        };
+        console.warn(errEntry.message);
+        batchLogs.push(errEntry);
+        options?.onBatchLog?.(errEntry);
+
+        for (const pageNumber of batchPages) {
+          results.push({
+            pageNumber,
+            pgnText: '',
+            error: errMsg,
+          });
+        }
+        bodyChunks.push(`{[%page ${batchLabel}] Pendiente de reintentar: ${errMsg.replace(/[{}]/g, '')}}`);
+      } finally {
+        // Release large base64 strings immediately after each batch finishes
+        renderedPages.length = 0;
+      }
+
+      completed += batchPages.length;
+      options?.onProgress?.(completed, total, batchPages[batchPages.length - 1]);
+    }
+  } finally {
+    await pdfDoc.cleanup().catch(() => {});
+    await loadingTask.destroy().catch(() => {});
+  }
+
+  const failedPages = results.filter((r) => Boolean(r.error));
+
+  const startPage = pageNumbers[0] ?? 1;
+  const endPage = pageNumbers[pageNumbers.length - 1] ?? startPage;
+  const pdfRange =
+    startPage === endPage ? `PDF p. ${startPage}` : `PDF pp. ${startPage}–${endPage}`;
+
+  const combinedBody = bodyChunks.join('\n\n').trim();
+  const bodyStartsWithHeader = /^\[\s*[A-Za-z0-9_]+\s+"(?:\\.|[^"\\])*"\s*\]/.test(combinedBody);
+
+  const headers: string[] = [];
+  if (!bodyStartsWithHeader) {
+    headers.push(
+      `[Event "${escapePgnHeaderValue(`${options?.chapterNumber || 'Cap.'}: ${options?.chapterTitle || 'Importación con Visión'}`)}"]`
+    );
+  }
+  headers.push(
+    `[Book "${escapePgnHeaderValue(options?.bookTitle || 'Libro de ajedrez')}"]`,
+    `[Volume "${escapePgnHeaderValue(options?.bookVolume || '')}"]`,
+    `[Author "${escapePgnHeaderValue(options?.bookAuthor || 'Mihail Marin')}"]`,
+    `[Chapter "${escapePgnHeaderValue(`${options?.chapterNumber || 'Cap.'} — ${options?.chapterTitle || 'Importación con Visión'}`)}"]`,
+    `[Page "${escapePgnHeaderValue(pdfRange)}"]`,
+    `[PdfPages "${escapePgnHeaderValue(pdfRange)}"]`,
+    `[SourceFormat "pdf_vision"]`,
+    `[ExtractionMethod "Gemini Vision (scale ${effectiveScale}, JPEG q=${effectiveQuality}, OCR ignored)"]`
+  );
+  if (options?.sourceFileName) {
+    headers.push(`[SourceFile "${escapePgnHeaderValue(options.sourceFileName)}"]`);
+  }
+  if (!bodyStartsWithHeader) {
+    headers.push('[Result "*"]');
+  }
+
+  const hasResultToken = /(?:1-0|0-1|1\/2-1\/2|\*)\s*$/.test(combinedBody);
+  const headerBlock = headers.join('\n');
+  const combinedPgn = bodyStartsWithHeader
+    ? `${headerBlock}\n${combinedBody}${combinedBody && !hasResultToken ? ' *' : combinedBody ? '' : '*'}\n`
+    : `${headerBlock}\n\n${combinedBody}${combinedBody && !hasResultToken ? ' *' : combinedBody ? '' : '*'}\n`;
+
+  return {
+    pages: results,
+    combinedPgn,
+    failedPages,
+    succeededCount,
+    batchLogs,
+  };
 }

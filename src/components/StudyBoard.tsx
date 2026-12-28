@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Chess, type Square } from 'chess.js';
 import { Chessboard, type Arrow, type PieceDropHandlerArgs, type SquareHandlerArgs } from 'react-chessboard';
 import {
@@ -8,23 +8,36 @@ import {
   ChevronsRight,
   Copy,
   Check,
+  ExternalLink,
   FlipVertical2,
   MoveUpRight,
   RotateCcw,
   AlertCircle,
   BookOpen,
   GitBranch,
+  PanelLeft,
+  Trash2,
 } from 'lucide-react';
-import type { PathStep, PositionRecord } from '../types/database';
+import type { BoardThemeId, PathStep, PositionEntry, PositionRecord } from '../types/database';
 import { getLegalPromotion, getTurnFromFen } from '../lib/chessUtils';
+import { getLineMoveOrderToNode } from '../lib/searchQueryDetector';
+import { BOARD_THEMES, BOARD_THEME_LIST } from '../lib/studyHelpers';
 
 interface StudyBoardProps {
   currentFen: string;
   path: PathStep[];
   currentStepIndex: number; // -1 = starting position
   positionRecord: PositionRecord;
+  globalPositionRecord?: PositionRecord;
+  activeChapterContinuationUcis?: Set<string>;
+  activeLineId?: string | null;
+  activeNodeId?: string | null;
   orientation: 'white' | 'black';
   showContinuationArrows: boolean;
+  boardTheme: BoardThemeId;
+  treeOpen?: boolean;
+  onToggleTreeDrawer?: () => void;
+  onChangeBoardTheme?: (theme: BoardThemeId) => void;
   onToggleOrientation: () => void;
   onToggleContinuationArrows: () => void;
   onMakeMove: (from: string, to: string, promotion?: string) => boolean;
@@ -34,6 +47,9 @@ interface StudyBoardProps {
   onGoForward: () => void;
   onGoEnd: () => void;
   onReturnToLastDocumented: () => void;
+  onJumpToEntry?: (entry: PositionEntry) => void;
+  canDeleteFromHere?: boolean;
+  onDeleteFromHere?: () => void;
 }
 
 interface PendingPromotion {
@@ -54,8 +70,16 @@ export function StudyBoard({
   path,
   currentStepIndex,
   positionRecord,
+  globalPositionRecord,
+  activeChapterContinuationUcis,
+  activeLineId,
+  activeNodeId,
   orientation,
   showContinuationArrows,
+  boardTheme,
+  treeOpen = false,
+  onToggleTreeDrawer,
+  onChangeBoardTheme,
   onToggleOrientation,
   onToggleContinuationArrows,
   onMakeMove,
@@ -65,10 +89,84 @@ export function StudyBoard({
   onGoForward,
   onGoEnd,
   onReturnToLastDocumented,
+  onJumpToEntry,
+  canDeleteFromHere = false,
+  onDeleteFromHere,
 }: StudyBoardProps) {
+  const themeConfig = BOARD_THEMES[boardTheme] ?? BOARD_THEMES.slate;
   const [selectedSquare, setSelectedSquare] = useState<string | null>(null);
   const [copiedFen, setCopiedFen] = useState(false);
   const [pendingPromotion, setPendingPromotion] = useState<PendingPromotion | null>(null);
+  const [transpoMenuOpen, setTranspoMenuOpen] = useState(false);
+  const transpoRef = useRef<HTMLDivElement | null>(null);
+  const activeStepRef = useRef<HTMLButtonElement | null>(null);
+
+  const transpoSourceRecord = globalPositionRecord ?? positionRecord;
+
+  const otherTranspositionEntries = useMemo(() => {
+    const entries = transpoSourceRecord.arrivingEntries ?? [];
+    const seen = new Set<string>();
+    const list: Array<{
+      key: string;
+      entry: PositionEntry;
+      moveOrderText: string;
+    }> = [];
+
+    for (const entry of entries) {
+      const nodeKey = entry.node?.id ?? 'root';
+      const dedupKey = `${entry.line.id}::${nodeKey}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+
+      const isExactCurrent =
+        entry.line.id === activeLineId &&
+        (entry.node?.id ?? null) === (activeNodeId ?? null);
+      if (isExactCurrent) continue;
+
+      // Skip starting root entries when there is no node (standard starting position appears in every chapter)
+      if (currentStepIndex === -1 && entry.node === null) continue;
+
+      const { moveOrderText } = getLineMoveOrderToNode(entry.line, entry.node);
+      list.push({
+        key: dedupKey,
+        entry,
+        moveOrderText,
+      });
+    }
+    return list;
+  }, [transpoSourceRecord, activeLineId, activeNodeId, currentStepIndex]);
+
+  useEffect(() => {
+    setTranspoMenuOpen(false);
+  }, [currentFen]);
+
+  useEffect(() => {
+    if (!transpoMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (transpoRef.current && !transpoRef.current.contains(e.target as Node)) {
+        setTranspoMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTranspoMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [transpoMenuOpen]);
+
+  useEffect(() => {
+    if (activeStepRef.current) {
+      activeStepRef.current.scrollIntoView({
+        inline: 'nearest',
+        block: 'nearest',
+        behavior: 'smooth',
+      });
+    }
+  }, [currentStepIndex]);
 
   const lastStep = currentStepIndex >= 0 ? path[currentStepIndex] : null;
   const activeTurn = getTurnFromFen(currentFen);
@@ -116,12 +214,22 @@ export function StudyBoard({
 
   const continuationArrows = useMemo<Arrow[]>(() => {
     if (!showContinuationArrows || !positionRecord.isDocumented) return [];
-    return positionRecord.continuations.slice(0, 5).map((cont, idx) => ({
-      startSquare: cont.from,
-      endSquare: cont.to,
-      color: idx === 0 ? 'rgba(201, 164, 98, 0.72)' : 'rgba(125, 162, 214, 0.56)',
-    }));
-  }, [showContinuationArrows, positionRecord]);
+    return positionRecord.continuations.slice(0, 5).map((cont, idx) => {
+      const fromActive =
+        !activeChapterContinuationUcis ||
+        activeChapterContinuationUcis.has(cont.uci);
+      return {
+        startSquare: cont.from,
+        endSquare: cont.to,
+        color:
+          idx === 0 && fromActive
+            ? 'rgba(201, 164, 98, 0.78)'
+            : fromActive
+              ? 'rgba(125, 162, 214, 0.56)'
+              : 'rgba(125, 162, 214, 0.28)',
+      };
+    });
+  }, [showContinuationArrows, positionRecord, activeChapterContinuationUcis]);
 
   const attemptMove = (from: string, to: string): boolean => {
     if (getLegalPromotion(currentFen, from, to)) {
@@ -186,55 +294,114 @@ export function StudyBoard({
     currentStepIndex < path.length - 1 || positionRecord.continuations.length > 0;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-4 py-4 lg:px-8">
-      <div className="flex w-full max-w-[600px] flex-col gap-3">
-        {/* Documented vs Undocumented Position Header */}
-        <div className="flex min-h-[28px] flex-wrap items-center justify-between gap-2 text-[12.5px]">
-          <div className="flex items-center gap-2">
-            {positionRecord.isDocumented ? (
-              <>
-                <BookOpen className="h-3.5 w-3.5 shrink-0 text-[#5FB88A]" aria-hidden="true" />
-                <span className="font-medium text-[#8ED0AC]">
-                  Posición documentada
-                </span>
-                <span className="text-[#4F5666]" aria-hidden="true">·</span>
-                <span className="font-mono text-[12px] tabular-nums text-[#9BA3B4]">
-                  {positionRecord.continuations.length}{' '}
-                  {positionRecord.continuations.length === 1
-                    ? 'continuación'
-                    : 'continuaciones'}
-                </span>
-                {positionRecord.isTransposition && (
-                  <>
-                    <span className="text-[#4F5666]" aria-hidden="true">·</span>
-                    <span className="inline-flex items-center gap-1 text-[#7DA2D6]">
-                      <GitBranch className="h-3 w-3" aria-hidden="true" />
-                      Transposición ({positionRecord.distinctMoveOrders} órdenes)
-                    </span>
-                  </>
-                )}
-              </>
-            ) : (
-              <>
-                <AlertCircle className="h-3.5 w-3.5 shrink-0 text-[#D98C5F]" aria-hidden="true" />
-                <span className="font-medium text-[#E5A780]">
-                  Fuera de la base de datos
-                </span>
-                <span className="text-[#4F5666]" aria-hidden="true">·</span>
-                <span className="text-[#8F98AB]">
-                  No aparece en las fuentes cargadas
-                </span>
-              </>
+    <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-4 py-4 lg:px-8 lg:py-5">
+      <div className="flex w-full max-w-[700px] flex-col gap-3">
+        {/* Top bar: Tree Drawer toggle + Position status + Turn */}
+        <div className="flex min-h-[30px] flex-wrap items-center justify-between gap-2 text-[12.5px]">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {onToggleTreeDrawer && (
+              <button
+                type="button"
+                onClick={onToggleTreeDrawer}
+                aria-expanded={treeOpen}
+                className={`hidden lg:inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                  treeOpen
+                    ? 'border-[#C9A462]/50 bg-[#C9A462]/14 text-[#F4EBD7]'
+                    : 'border-white/[0.1] bg-[#161920] text-[#B8C0CF] hover:border-white/[0.2] hover:text-[#ECEEF2]'
+                }`}
+              >
+                <PanelLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Índice de líneas</span>
+              </button>
             )}
+
+            <div className="flex items-center gap-2">
+              {positionRecord.isDocumented ? (
+                <>
+                  <BookOpen className="h-3.5 w-3.5 shrink-0 text-[#5FB88A]" aria-hidden="true" />
+                  <span className="font-medium text-[#8ED0AC]">
+                    Documentada
+                  </span>
+                  <span className="text-[#4F5666]" aria-hidden="true">·</span>
+                  <span className="font-mono text-[12px] tabular-nums text-[#9BA3B4]">
+                    {positionRecord.continuations.length}{' '}
+                    {positionRecord.continuations.length === 1 ? 'cont.' : 'conts.'}
+                  </span>
+                  {otherTranspositionEntries.length > 0 && (
+                    <>
+                      <span className="text-[#4F5666]" aria-hidden="true">·</span>
+                      <div ref={transpoRef} className="relative">
+                        <button
+                          type="button"
+                          onClick={() => setTranspoMenuOpen((v) => !v)}
+                          aria-expanded={transpoMenuOpen}
+                          className="inline-flex items-center gap-1 rounded border border-[#7DA2D6]/35 bg-[#7DA2D6]/12 px-2 py-0.5 text-[11.5px] font-medium text-[#A8C4EA] transition-colors hover:border-[#7DA2D6]/60 hover:bg-[#7DA2D6]/20"
+                        >
+                          <GitBranch className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          <span>
+                            Transpone a {otherTranspositionEntries.length}{' '}
+                            {otherTranspositionEntries.length === 1 ? 'variante' : 'variantes'}
+                          </span>
+                        </button>
+
+                        {transpoMenuOpen && (
+                          <div className="absolute left-0 top-full z-30 mt-1.5 w-[300px] overflow-hidden rounded-md border border-white/[0.14] bg-[#171B23] shadow-2xl sm:w-[340px]">
+                            <div className="border-b border-white/[0.08] px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.06em] text-[#9BA3B4]">
+                              Misma posición en otros capítulos/ramas
+                            </div>
+                            <div className="study-scroll max-h-[260px] divide-y divide-white/[0.06] overflow-y-auto">
+                              {otherTranspositionEntries.map((item) => (
+                                <button
+                                  key={item.key}
+                                  type="button"
+                                  onClick={() => {
+                                    onJumpToEntry?.(item.entry);
+                                    setTranspoMenuOpen(false);
+                                  }}
+                                  className="flex w-full flex-col gap-0.5 px-3 py-2 text-left transition-colors hover:bg-white/[0.05]"
+                                >
+                                  <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                                    <span
+                                      className="font-semibold"
+                                      style={{ color: item.entry.source.accentColor || '#C9A462' }}
+                                    >
+                                      {item.entry.source.shortLabel || item.entry.source.title}
+                                    </span>
+                                    <span className="text-[#4F5666]">·</span>
+                                    <span className="text-[#ECEEF2]">
+                                      {item.entry.effectiveChapter}
+                                    </span>
+                                  </div>
+                                  <span className="truncate font-mono text-[10.5px] text-[#8F98AB]">
+                                    {item.moveOrderText}
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </>
+              ) : (
+                <>
+                  <AlertCircle className="h-3.5 w-3.5 shrink-0 text-[#D98C5F]" aria-hidden="true" />
+                  <span className="font-medium text-[#E5A780]">
+                    Fuera de la base
+                  </span>
+                </>
+              )}
+            </div>
           </div>
 
-          <span className="text-[12px] text-[#7C8699]">
+          <span className="text-[12px] text-[#8F98AB]">
             Juegan {activeTurn === 'w' ? 'blancas' : 'negras'}
           </span>
         </div>
 
         {/* Chessboard Container */}
-        <div className="relative mx-auto aspect-square w-full max-w-[min(560px,calc(100vh-250px))] overflow-hidden rounded-[6px] border border-white/[0.12] bg-[#15181E] shadow-[0_20px_50px_-24px_rgba(0,0,0,0.85)]">
+        <div className="relative mx-auto aspect-square w-full max-w-[min(660px,calc(100vh-225px))] overflow-hidden rounded-[6px] border border-white/[0.12] bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)]">
           <Chessboard
             options={{
               id: 'english-opening-board',
@@ -246,16 +413,16 @@ export function StudyBoard({
               animationDurationInMs: 160,
               arrows: continuationArrows,
               squareStyles,
-              darkSquareStyle: { backgroundColor: '#667282' },
-              lightSquareStyle: { backgroundColor: '#CBC4B4' },
+              darkSquareStyle: { backgroundColor: themeConfig.darkSquare },
+              lightSquareStyle: { backgroundColor: themeConfig.lightSquare },
               darkSquareNotationStyle: {
-                color: '#E5DFD2',
+                color: themeConfig.darkNotation,
                 fontFamily: 'JetBrains Mono, monospace',
                 fontSize: '11px',
                 fontWeight: 500,
               },
               lightSquareNotationStyle: {
-                color: '#46505D',
+                color: themeConfig.lightNotation,
                 fontFamily: 'JetBrains Mono, monospace',
                 fontSize: '11px',
                 fontWeight: 500,
@@ -347,6 +514,7 @@ export function StudyBoard({
                   </span>
                 )}
                 <button
+                  ref={isCurrent ? activeStepRef : undefined}
                   type="button"
                   onClick={() => onGoToStep(idx)}
                   className={`whitespace-nowrap rounded px-1.5 py-0.5 font-mono text-[12px] tabular-nums transition-colors ${
@@ -409,7 +577,40 @@ export function StudyBoard({
             </button>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {onChangeBoardTheme && (
+              <div
+                role="group"
+                aria-label="Tema del tablero"
+                className="inline-flex h-9 items-center gap-1 rounded-md border border-white/[0.08] bg-[#161920] px-1.5"
+              >
+                {BOARD_THEME_LIST.map((t) => {
+                  const active = boardTheme === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => onChangeBoardTheme(t.id)}
+                      title={`Tablero: ${t.label}`}
+                      aria-label={`Tema ${t.label}`}
+                      aria-pressed={active}
+                      className={`h-5 w-5 overflow-hidden rounded-[3px] border transition-transform ${
+                        active
+                          ? 'scale-105 border-[#C9A462] ring-1 ring-[#C9A462]/60'
+                          : 'border-white/[0.15] opacity-75 hover:opacity-100'
+                      }`}
+                    >
+                      <span className="grid h-full w-full grid-cols-2 grid-rows-2">
+                        <span style={{ backgroundColor: t.lightSquare }} />
+                        <span style={{ backgroundColor: t.darkSquare }} />
+                        <span style={{ backgroundColor: t.darkSquare }} />
+                        <span style={{ backgroundColor: t.lightSquare }} />
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             <button
               type="button"
               onClick={onToggleContinuationArrows}
@@ -450,6 +651,34 @@ export function StudyBoard({
                 </>
               )}
             </button>
+            <a
+              href={`https://lichess.org/analysis/${currentFen.trim().replace(/\s+/g, '_')}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Abrir esta posición en el análisis de Lichess"
+              className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.08] bg-[#161920] px-2.5 text-[12px] font-medium text-[#9BA3B4] transition-colors hover:border-[#C9A462]/45 hover:bg-[#20242E] hover:text-[#ECEEF2]"
+            >
+              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">Abrir en Lichess</span>
+            </a>
+            {onDeleteFromHere && (
+              <button
+                type="button"
+                onClick={onDeleteFromHere}
+                disabled={!canDeleteFromHere}
+                title={
+                  canDeleteFromHere
+                    ? 'Eliminar desde aquí (esta jugada y las siguientes)'
+                    : 'No se puede eliminar la posición inicial'
+                }
+                aria-label="Eliminar desde aquí"
+                className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.08] bg-[#161920] px-2.5 text-[12px] font-medium text-[#9BA3B4] transition-colors hover:border-[#E06C65]/50 hover:bg-[#E06C65]/12 hover:text-[#F09B95] disabled:opacity-35 disabled:hover:border-white/[0.08] disabled:hover:bg-[#161920] disabled:hover:text-[#9BA3B4]"
+              >
+                <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="hidden xl:inline">Eliminar desde aquí</span>
+                <span className="hidden sm:inline xl:hidden">Eliminar</span>
+              </button>
+            )}
           </div>
         </div>
       </div>

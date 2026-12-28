@@ -16,6 +16,7 @@ import {
   getMoveNumberAndTurn,
   normalizeFen,
 } from './chessUtils';
+import { normalizePgnOcrDraft } from './pgnSanitizer';
 
 type TokenType =
   | 'COMMENT'
@@ -73,12 +74,302 @@ const STANDALONE_GLYPH_TO_NAG: Record<string, string> = {
  * block comments `{...}`, line comments `;...`, `%` directives, and nested RAV
  * variations intact. Strips any leading UTF-8 BOM.
  */
-function splitPgnGames(raw: string): string[] {
+const HEADER_LINE_REGEX = /^\[\s*[A-Za-z0-9_]+\s+"(?:\\.|[^"\\])*"\s*\]\s*$/;
+const EVENT_HEADER_START_REGEX = /^\[\s*Event\s+"/i;
+const CHATTER_PREFIX_REGEX =
+  /^(?:here(?:'s| is)|sure[,!:]?|sorry[,!:]?|wait\b[,!.:]?|note:|actually[,!:]?|correction:|oops[,!:]?|i(?:'ve| have| made| noticed)|let me|my bad|apologies[,!:]?|my apologies|of course[,!:]?|okay[,!:]?|ok[,!:]?|alright[,!:]?|got it[,!:]?|thanks[,!:]?|thank you|please note|important:|warning:|reminder:|aqu[íi] tienes|nota:|correcci[óo]n:|perd[óo]n[,!:]?|espera\b[,!.:]?|observaci[óo]n:|listo[,!:]?|disculpa[,!:]?|he corregido|lo siento[,!:]?|ups[,!:]?)/i;
+
+/**
+ * Finds the first closing game result token (`*`, `1-0`, `0-1`, `1/2-1/2`)
+ * outside `{...}` and `;` comments on a single line.
+ */
+function findResultTokenOutsideComments(
+  line: string
+): { endIndex: number; remainder: string } | null {
+  let inBrace = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inBrace) {
+      if (ch === '}') inBrace = false;
+      continue;
+    }
+    if (ch === ';') break;
+    if (ch === '{') {
+      inBrace = true;
+      continue;
+    }
+    const prevOk = i === 0 || /\s/.test(line[i - 1]);
+    if (!prevOk) continue;
+    const m = line.slice(i).match(/^(?:1\/2-1\/2|1-0|0-1|\*)(?=\s|$)/);
+    if (m) {
+      const endIndex = i + m[0].length;
+      return { endIndex, remainder: line.slice(endIndex).trim() };
+    }
+  }
+  return null;
+}
+
+/**
+ * Removes markdown fences and stray AI chatter/self-corrections strictly outside
+ * `{...}` comments, before the first `[Event]`/`[Header]`, between a closing
+ * result token (`*`, `1-0`, `0-1`, `1/2-1/2`) and the next `[Event ...]`, or
+ * after the final result token.
+ */
+function sanitizeRawPgnText(raw: string): string {
   const normalized = raw
     .replace(/^\uFEFF/, '')
     .replace(/\r\n/g, '\n')
-    .replace(/\r/g, '\n')
-    .trim();
+    .replace(/\r/g, '\n');
+
+  const rawLines = normalized.split('\n');
+  const hasAnyHeader = rawLines.some((l) => HEADER_LINE_REGEX.test(l.trim()));
+
+  const queue = [...rawLines];
+  const cleaned: string[] = [];
+  let inBraceComment = false;
+  let seenHeader = false;
+  let awaitingNextHeaderAfterResult = false;
+
+  const updateBraceState = (line: string) => {
+    if (!inBraceComment && line.startsWith('%')) return;
+    for (let c = 0; c < line.length; c++) {
+      const ch = line[c];
+      if (inBraceComment) {
+        if (ch === '}') inBraceComment = false;
+      } else {
+        if (ch === ';') break;
+        if (ch === '{') inBraceComment = true;
+      }
+    }
+  };
+
+  while (queue.length > 0) {
+    const line = queue.shift()!;
+    const trimmed = line.trim();
+
+    if (inBraceComment) {
+      cleaned.push(line);
+      updateBraceState(line);
+      continue;
+    }
+
+    // Always strip markdown code fence lines outside comments
+    if (trimmed.includes('```')) {
+      continue;
+    }
+
+    // Preserve blank lines safely
+    if (!trimmed) {
+      cleaned.push(line);
+      continue;
+    }
+
+    // If a conversational leak immediately precedes an inline [Event "..."], keep the header
+    const inlineEventIdx = trimmed.search(/\[\s*Event\s+"/i);
+    if (inlineEventIdx > 0 && CHATTER_PREFIX_REGEX.test(trimmed)) {
+      queue.unshift(trimmed.slice(inlineEventIdx));
+      continue;
+    }
+
+    const isHeader = HEADER_LINE_REGEX.test(trimmed);
+    const isCommentStart =
+      trimmed.startsWith('{') || trimmed.startsWith(';') || trimmed.startsWith('%');
+
+    if (isHeader) {
+      if (EVENT_HEADER_START_REGEX.test(trimmed) || !awaitingNextHeaderAfterResult) {
+        seenHeader = true;
+        awaitingNextHeaderAfterResult = false;
+        cleaned.push(line);
+      }
+      continue;
+    }
+
+    // Drop stray non-header, non-comment lines before the first header in headered PGNs
+    if (hasAnyHeader && !seenHeader && !isCommentStart) {
+      continue;
+    }
+
+    // Cut any non-[Event ...] text appearing after a closing result token
+    if (awaitingNextHeaderAfterResult) {
+      continue;
+    }
+
+    // Drop conversational leaks outside braces (even if they reference move numbers like "Oops, 12. e3")
+    if (!isCommentStart && CHATTER_PREFIX_REGEX.test(trimmed)) {
+      continue;
+    }
+
+    // Cut trailing invalid text on the same line right after *, 1-0, 0-1, or 1/2-1/2
+    const resultHit = findResultTokenOutsideComments(line);
+    if (resultHit) {
+      const beforeAndResult = line.slice(0, resultHit.endIndex).trimEnd();
+      cleaned.push(beforeAndResult);
+      updateBraceState(beforeAndResult);
+      awaitingNextHeaderAfterResult = true;
+      if (resultHit.remainder && EVENT_HEADER_START_REGEX.test(resultHit.remainder)) {
+        queue.unshift(resultHit.remainder);
+      }
+      continue;
+    }
+
+    cleaned.push(line);
+    updateBraceState(line);
+  }
+
+  return cleaned.join('\n').trim();
+}
+
+/**
+ * Strips spaces before move evaluation suffixes (!, ?, !?, ?!, !!, ??)
+ * strictly outside `{...}`, `;...`, and `%...` comments.
+ */
+function normalizeSpacingOutsideComments(body: string): string {
+  let out = '';
+  let i = 0;
+  const len = body.length;
+  let inBrace = false;
+
+  while (i < len) {
+    const ch = body[i];
+    if (inBrace) {
+      out += ch;
+      if (ch === '}') inBrace = false;
+      i++;
+      continue;
+    }
+    if (ch === '{') {
+      inBrace = true;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === ';' || (ch === '%' && (i === 0 || body[i - 1] === '\n'))) {
+      while (i < len && body[i] !== '\n') {
+        out += body[i++];
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+
+  // Collapse whitespace before ! / ? / !? / ?! / !! / ?? only outside comment segments
+  // Re-walk segments cleanly to guarantee zero mutation inside `{...}`
+  let result = '';
+  let idx = 0;
+  inBrace = false;
+  let chunkStart = 0;
+
+  const flushPlain = (end: number) => {
+    if (end <= chunkStart) return;
+    const plain = out.slice(chunkStart, end);
+    result += plain.replace(/[ \t]+([!?]{1,2})(?=[\s(){};]|$)/g, '$1');
+  };
+
+  while (idx < out.length) {
+    const ch = out[idx];
+    if (inBrace) {
+      result += ch;
+      if (ch === '}') {
+        inBrace = false;
+        chunkStart = idx + 1;
+      }
+      idx++;
+    } else if (ch === '{') {
+      flushPlain(idx);
+      inBrace = true;
+      result += ch;
+      idx++;
+    } else {
+      idx++;
+    }
+  }
+  if (!inBrace) {
+    flushPlain(out.length);
+  }
+  return result;
+}
+
+/**
+ * Extracts trailing Unicode/ASCII evaluation glyphs directly attached to a SAN move
+ * (e.g. "Ne4±", "Ne4+=", "Be2=") without corrupting pawn promotions like "e8=Q".
+ */
+function splitAttachedEvalGlyphs(raw: string): { core: string; extraNags: string[] } {
+  let core = raw;
+  const extraNags: string[] = [];
+  const attachedGlyphs = ['+=', '=+', '+-', '-+', '±', '∓', '∞', '□', '→', '↑', '⇄', '∆', '⌓', '='];
+
+  let changed = true;
+  while (changed && core.length > 1) {
+    changed = false;
+    for (const g of attachedGlyphs) {
+      if (core.endsWith(g)) {
+        // Never strip '=' if it is the entire token or preceded only by empty string
+        const prefix = core.slice(0, -g.length);
+        if (!prefix) continue;
+        const nag = STANDALONE_GLYPH_TO_NAG[g];
+        if (nag) {
+          extraNags.unshift(nag);
+          core = prefix;
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+
+  return { core, extraNags };
+}
+
+function parseMoveNumToken(val: string): { moveNumber: number; isBlack: boolean } | null {
+  const m = val.match(/^(\d+)(\.+)$/);
+  if (!m) return null;
+  return {
+    moveNumber: Number.parseInt(m[1], 10),
+    isBlack: m[2].length >= 2,
+  };
+}
+
+/**
+ * Deduplicates consecutive redundant move numbers in a token stream:
+ * - "12. 12. e3" -> "12. e3"
+ * - "12. e3 12... Ne7" -> "12. e3 Ne7"
+ */
+function deduplicateMoveNumberTokens(tokens: PgnToken[]): PgnToken[] {
+  const out: PgnToken[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.type === 'MOVE_NUM') {
+      const prev = out[out.length - 1];
+      if (prev && prev.type === 'MOVE_NUM') {
+        // Keep the latest move number token
+        out[out.length - 1] = tok;
+        continue;
+      }
+
+      const parsedCur = parseMoveNumToken(tok.value);
+      if (parsedCur && parsedCur.isBlack) {
+        // Look backwards past NAGs to see if we just had "<N>. <whiteMove>"
+        let j = out.length - 1;
+        while (j >= 0 && out[j].type === 'NAG') j--;
+        const maybeWhiteMove = j >= 0 ? out[j] : null;
+        const maybeWhiteNum = j >= 1 ? out[j - 1] : null;
+        if (maybeWhiteMove?.type === 'SYMBOL' && maybeWhiteNum?.type === 'MOVE_NUM') {
+          const parsedPrev = parseMoveNumToken(maybeWhiteNum.value);
+          if (parsedPrev && !parsedPrev.isBlack && parsedPrev.moveNumber === parsedCur.moveNumber) {
+            // Drop redundant "N..." immediately following "N. <whiteMove>"
+            continue;
+          }
+        }
+      }
+    }
+    out.push(tok);
+  }
+  return out;
+}
+
+function splitPgnGames(raw: string): string[] {
+  const normalized = sanitizeRawPgnText(raw);
   if (!normalized) return [];
 
   const lines = normalized.split('\n');
@@ -167,10 +458,11 @@ function parseHeadersAndBody(gameText: string): {
 }
 
 function tokenizeMovetext(
-  body: string,
+  rawBody: string,
   gameIndex: number,
   warnings: ParseWarning[]
 ): PgnToken[] {
+  const body = normalizeSpacingOutsideComments(rawBody);
   const tokens: PgnToken[] = [];
   let i = 0;
   const len = body.length;
@@ -310,7 +602,7 @@ function tokenizeMovetext(
     }
   }
 
-  return tokens;
+  return deduplicateMoveNumberTokens(tokens);
 }
 
 /**
@@ -544,7 +836,8 @@ export function buildIntegrityReport(
  * before/after moves, custom starting FENs, and all PGN headers.
  */
 export function parsePgnText(rawPgn: string, options: PgnImportOptions): PgnParseResult {
-  const games = splitPgnGames(rawPgn);
+  const normalizedPgn = normalizePgnOcrDraft(rawPgn).pgn;
+  const games = splitPgnGames(normalizedPgn);
   const lines: ImportedLine[] = [];
   const warnings: ParseWarning[] = [];
 
@@ -755,7 +1048,7 @@ export function parsePgnText(rawPgn: string, options: PgnImportOptions): PgnPars
           let ravParent: VariationNode | null = initialParent;
 
           if (lastNode) {
-            branchFen = getExactFenBefore(lastNode, validStartingFen, parentMap);
+            branchFen = getExactFenBefore(lastNode, startFen, parentMap);
             const isLastInSeqRoots = seqRoots.includes(lastNode);
             if (isLastInSeqRoots) {
               ravParent = initialParent;
@@ -808,8 +1101,44 @@ export function parsePgnText(rawPgn: string, options: PgnImportOptions): PgnPars
             continue;
           }
 
-          const { cleanSan, nags: suffixNags } = extractSanAndSuffixNags(token.value);
-          if (!cleanSan || cleanSan === '--') {
+          // Handle explicit illegible/missing-move placeholder "[?]" from Vision OCR
+          if (/^\[\?+\][.,;:]?$/.test(token.value)) {
+            const expected = getMoveNumberAndTurn(chess.fen());
+            const lineLabel = buildLineTitle(headers, gameIndex);
+            const expectedLabel = `${expected.moveNumber}${expected.turn === 'w' ? '.' : '...'} (${expected.turn === 'w' ? 'blancas' : 'negras'})`;
+            warnings.push({
+              gameIndex,
+              severity: 'warning',
+              category: 'unknown_token',
+              message: `Jugada faltante en el PDF en "${lineLabel}" (${expectedLabel}): marcador "${token.value}" para revisión manual. Se conservaron ${stats.totalMoves} jugadas válidas previas.`,
+              token: token.value,
+            });
+
+            if (depth === 0) {
+              while (cursor < tokens.length) {
+                const rem = tokens[cursor++];
+                if (rem.type === 'RESULT') {
+                  result = rem.value;
+                }
+              }
+              return seqRoots;
+            } else {
+              let parenDepth = 1;
+              while (cursor < tokens.length && parenDepth > 0) {
+                const rem = tokens[cursor++];
+                if (rem.type === 'OPEN_PAREN') parenDepth++;
+                else if (rem.type === 'CLOSE_PAREN') parenDepth--;
+              }
+              return seqRoots;
+            }
+          }
+
+          const { cleanSan: afterSuffix, nags: suffixNags } = extractSanAndSuffixNags(token.value);
+          const { core: cleanSan, extraNags: evalNags } = splitAttachedEvalGlyphs(afterSuffix);
+          const { cleanSan: finalSan, nags: suffixNags2 } = extractSanAndSuffixNags(cleanSan);
+          const combinedNags = [...suffixNags2, ...evalNags, ...suffixNags];
+
+          if (!finalSan || finalSan === '--') {
             warnings.push({
               gameIndex,
               severity: 'warning',
@@ -821,7 +1150,7 @@ export function parsePgnText(rawPgn: string, options: PgnImportOptions): PgnPars
           }
 
           // Normalize zero castling "0-0" / "0-0-0" -> "O-O" / "O-O-O"
-          const normalizedSan = cleanSan
+          const normalizedSan = finalSan
             .replace(/^0-0-0/, 'O-O-O')
             .replace(/^0-0/, 'O-O');
 
@@ -833,14 +1162,35 @@ export function parsePgnText(rawPgn: string, options: PgnImportOptions): PgnPars
           }
 
           if (!moved) {
+            const expected = getMoveNumberAndTurn(chess.fen());
+            const lineLabel = buildLineTitle(headers, gameIndex);
+            const expectedLabel = `${expected.moveNumber}${expected.turn === 'w' ? '.' : '...'} (${expected.turn === 'w' ? 'blancas' : 'negras'})`;
             warnings.push({
               gameIndex,
               severity: 'error',
               category: 'illegal_move',
-              message: `Jugada inválida o ilegal: "${token.value}".`,
+              message: `Se detuvo "${lineLabel}" en ${expectedLabel}: jugada ilegal o falta una jugada intermedia ("${token.value}"). Se conservaron ${stats.totalMoves} jugadas válidas previas.`,
               token: token.value,
             });
-            continue;
+
+            // Fault tolerance: preserve all valid moves parsed so far without cascading bogus errors
+            if (depth === 0) {
+              while (cursor < tokens.length) {
+                const rem = tokens[cursor++];
+                if (rem.type === 'RESULT') {
+                  result = rem.value;
+                }
+              }
+              return seqRoots;
+            } else {
+              let parenDepth = 1;
+              while (cursor < tokens.length && parenDepth > 0) {
+                const rem = tokens[cursor++];
+                if (rem.type === 'OPEN_PAREN') parenDepth++;
+                else if (rem.type === 'CLOSE_PAREN') parenDepth--;
+              }
+              return seqRoots;
+            }
           }
 
           const { moveNumber, turn } = getMoveNumberAndTurn(moved.before);
@@ -860,7 +1210,7 @@ export function parsePgnText(rawPgn: string, options: PgnImportOptions): PgnPars
             ply: getPlyFromFen(moved.before),
             moveNumber,
             turn,
-            nags: [...suffixNags],
+            nags: [...combinedNags],
             commentBefore: pendingComments.length > 0 ? [...pendingComments] : [],
             commentAfter: [],
             children: [],
@@ -876,7 +1226,7 @@ export function parsePgnText(rawPgn: string, options: PgnImportOptions): PgnPars
           }
           pendingMeta = {};
           stats.totalMoves++;
-          stats.totalNags += suffixNags.length;
+          stats.totalNags += combinedNags.length;
           sequenceHasMoves = true;
 
           parentMap.set(node.id, node);
@@ -922,7 +1272,171 @@ export function parsePgnText(rawPgn: string, options: PgnImportOptions): PgnPars
       return seqRoots;
     };
 
-    const rootNodes = parseSequence(validStartingFen, null, 0);
+    // Detect mid-game continuation blocks starting after move 1 without a [FEN] header
+    let linkedAnchor: { line: ImportedLine; node: VariationNode } | null = null;
+    if (!headers.FEN) {
+      let firstMoveNumInfo: { moveNumber: number; isBlack: boolean } | null = null;
+      let firstMoveSan: string | null = null;
+      for (const t of tokens) {
+        if (t.type === 'COMMENT' || t.type === 'NAG') continue;
+        if (t.type === 'MOVE_NUM' && !firstMoveNumInfo) {
+          firstMoveNumInfo = parseMoveNumToken(t.value);
+          continue;
+        }
+        if (t.type === 'SYMBOL' && !STANDALONE_GLYPH_TO_NAG[t.value]) {
+          firstMoveSan = splitAttachedEvalGlyphs(extractSanAndSuffixNags(t.value).cleanSan)
+            .core.replace(/^0-0-0/, 'O-O-O')
+            .replace(/^0-0/, 'O-O');
+          break;
+        }
+        break;
+      }
+
+      const isMidGameStart =
+        firstMoveNumInfo !== null &&
+        (firstMoveNumInfo.moveNumber > 1 || (firstMoveNumInfo.moveNumber === 1 && firstMoveNumInfo.isBlack));
+
+      if (isMidGameStart && firstMoveNumInfo && firstMoveSan) {
+        const targetPrevMoveNum = firstMoveNumInfo.isBlack
+          ? firstMoveNumInfo.moveNumber
+          : firstMoveNumInfo.moveNumber - 1;
+        const targetPrevTurn: 'w' | 'b' = firstMoveNumInfo.isBlack ? 'w' : 'b';
+        const lineLabel = buildLineTitle(headers, gameIndex);
+        const startLabel = `${firstMoveNumInfo.moveNumber}${firstMoveNumInfo.isBlack ? '...' : '.'} ${firstMoveSan}`;
+
+        // Search preceding parsed lines (most recent first) for a matching legal anchor position
+        const findAnchorInLine = (candidateLine: ImportedLine): VariationNode | null => {
+          const allNodes: VariationNode[] = [];
+          const collectMainFirst = (nodes: VariationNode[]) => {
+            if (nodes.length === 0) return;
+            const [main, ...alts] = nodes;
+            allNodes.push(main);
+            if (main.children.length > 0) collectMainFirst(main.children);
+            for (const alt of alts) collectMainFirst([alt]);
+          };
+          collectMainFirst(candidateLine.rootNodes);
+
+          for (const n of allNodes) {
+            if (n.moveNumber !== targetPrevMoveNum || n.turn !== targetPrevTurn) continue;
+            try {
+              const probe = new Chess(n.fullFenAfter);
+              if (probe.move(firstMoveSan!, { strict: false })) {
+                return n;
+              }
+            } catch {
+              // skip non-matching anchor
+            }
+          }
+          return null;
+        };
+
+        for (let lIdx = lines.length - 1; lIdx >= 0; lIdx--) {
+          const anchor = findAnchorInLine(lines[lIdx]);
+          if (anchor) {
+            linkedAnchor = { line: lines[lIdx], node: anchor };
+            break;
+          }
+        }
+
+        if (!linkedAnchor) {
+          // Preserve raw continuation for manual review without aborting the chapter or flooding illegal_move errors
+          warnings.push({
+            gameIndex,
+            severity: 'warning',
+            category: 'unknown_token',
+            message: `Fragmento de continuación "${lineLabel}" (empieza en ${startLabel} sin [FEN]) conservado para revisión manual sin abortar el capítulo.`,
+            token: startLabel,
+          });
+          lines.push({
+            id: lineId,
+            sourceId: options.sourceId,
+            title: provenance.gameTitle || `Línea #${gameIndex + 1}`,
+            startingFen: validStartingFen,
+            normalizedStartingFen: normalizeFen(validStartingFen),
+            rootComments: body.trim() ? [`[Fragmento ${startLabel}] ${body.trim()}`] : [],
+            rootNodes: [],
+            result,
+            headers,
+            provenance,
+            rawPgn: gameText,
+            stats,
+            reviewStatus: 'pending_review',
+            integrityIssues: warnings.slice(gameWarningsStart),
+          });
+          return;
+        }
+      }
+    }
+
+    const effectiveStartFen = linkedAnchor ? linkedAnchor.node.fullFenAfter : validStartingFen;
+    const effectiveParent = linkedAnchor ? linkedAnchor.node : null;
+    const rootNodes = parseSequence(effectiveStartFen, effectiveParent, 0);
+
+    if (linkedAnchor && rootNodes.length > 0) {
+      // Attach auto-linked fragment directly onto the matched anchor node inside the preceding line
+      const anchorLine = linkedAnchor.line;
+      const anchorNode = linkedAnchor.node;
+      let attachSeq = anchorLine.stats.totalMoves + 100;
+
+      const reindexSubtree = (
+        nodes: VariationNode[],
+        targetParentId: string | null,
+        existingIds: Set<string>
+      ) => {
+        for (const n of nodes) {
+          if (existingIds.has(n.id)) {
+            n.id = `${anchorLine.id}_lnk${++attachSeq}`;
+          }
+          existingIds.add(n.id);
+          n.lineId = anchorLine.id;
+          n.parentId = targetParentId;
+          reindexSubtree(n.children, n.id, existingIds);
+        }
+      };
+
+      const existingIds = new Set<string>();
+      const collectIds = (nodes: VariationNode[]) => {
+        for (const n of nodes) {
+          existingIds.add(n.id);
+          collectIds(n.children);
+        }
+      };
+      collectIds(anchorLine.rootNodes);
+      reindexSubtree(rootNodes, anchorNode.id, existingIds);
+
+      for (const r of rootNodes) {
+        const dup = anchorNode.children.find((c) => c.uci === r.uci);
+        if (dup) {
+          dup.commentBefore.push(...r.commentBefore.filter((c) => !dup.commentBefore.includes(c)));
+          dup.commentAfter.push(...r.commentAfter.filter((c) => !dup.commentAfter.includes(c)));
+          for (const g of r.nags) {
+            if (!dup.nags.includes(g)) dup.nags.push(g);
+          }
+          for (const ch of r.children) {
+            ch.parentId = dup.id;
+            dup.children.push(ch);
+          }
+        } else {
+          r.isMainLineOfParent = anchorNode.children.length === 0;
+          anchorNode.children.push(r);
+        }
+      }
+
+      const revalidated = validateLineTree(anchorLine, gameIndex);
+      anchorLine.stats.totalMoves = revalidated.nodeCount;
+      anchorLine.stats.totalComments = revalidated.commentCount;
+      anchorLine.stats.totalNags = revalidated.nagCount;
+      anchorLine.stats.maxDepth = revalidated.maxDepth;
+      anchorLine.stats.totalVariations += stats.totalVariations + (anchorNode.children.length > 1 ? 1 : 0);
+
+      warnings.push({
+        gameIndex,
+        severity: 'warning',
+        category: 'unknown_token',
+        message: `Fragmento "${buildLineTitle(headers, gameIndex)}" enlazado automáticamente tras ${anchorNode.moveNumber}${anchorNode.turn === 'w' ? '.' : '...'} ${anchorNode.san} en "${anchorLine.title}".`,
+      });
+      return;
+    }
 
     if (rootNodes.length === 0 && rootComments.length === 0) {
       warnings.push({
@@ -960,13 +1474,16 @@ export function parsePgnText(rawPgn: string, options: PgnImportOptions): PgnPars
     line.reviewStatus = allLineIssues.length > 0 ? 'pending_review' : 'verified';
 
     lines.push(line);
-
-    aggMoves += stats.totalMoves;
-    aggVariations += stats.totalVariations;
-    if (line.stats.maxDepth > aggMaxDepth) aggMaxDepth = line.stats.maxDepth;
-    aggComments += stats.totalComments;
-    aggNags += stats.totalNags;
   });
+
+  // Compute aggregate stats directly from finalized lines (accurate after auto-linked fragments)
+  for (const line of lines) {
+    aggMoves += line.stats.totalMoves;
+    aggVariations += line.stats.totalVariations;
+    if (line.stats.maxDepth > aggMaxDepth) aggMaxDepth = line.stats.maxDepth;
+    aggComments += line.stats.totalComments;
+    aggNags += line.stats.totalNags;
+  }
 
   const integrityReport = buildIntegrityReport(lines, warnings);
 

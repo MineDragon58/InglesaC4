@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from 'react';
 import { Upload, FileText, AlertTriangle, CheckCircle2, ArrowRight } from 'lucide-react';
 import type { BookSource, ImportedLine } from '../types/database';
 import { parsePgnText } from '../lib/pgnParser';
+import { mergeLinesByChapter } from '../lib/chapterTreeMerger';
 
 interface ImportViewProps {
   sources: BookSource[];
@@ -45,7 +46,11 @@ export function ImportView({
 
   const handleConfirmImport = () => {
     if (!previewResult || previewResult.lines.length === 0) return;
-    onImportLines(previewResult.lines);
+    const unified = mergeLinesByChapter(previewResult.lines, {
+      forceSingleChapterLabel: chapter.trim() || undefined,
+    });
+    if (unified.length === 0) return;
+    onImportLines(unified);
   };
 
   const selectedSource = sources.find((s) => s.id === sourceId);

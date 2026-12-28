@@ -40,6 +40,7 @@ export interface VariationNode {
   commentBefore: string[];
   commentAfter: string[];
   children: VariationNode[]; // children[0] = main continuation; children[1..] = RAV subvariations
+  variations?: VariationNode[]; // optional explicit recursive subvariations list (defaults to children.slice(1))
   isMainLineOfParent: boolean;
   chapterOverride?: string;
   pageOverride?: string;
@@ -170,12 +171,126 @@ export interface PositionRecord {
   distinctMoveOrders: number;
 }
 
+export interface TrainingProgressEntry {
+  lineId: string;
+  side: 'w' | 'b';
+  lastPracticedAt: string;
+  bestAccuracy: number; // 0..100 integer
+  lastAccuracy: number; // 0..100 integer
+  attempts: number;
+}
+
+export type Sm2Result = 'fail' | 'hint' | 'pass';
+
+export type Sm2Grade = 'again' | 'hard' | 'good' | 'easy';
+
+export interface Sm2Record {
+  key: string;
+  kind: 'line' | 'position';
+  lineId: string;
+  normalizedFen?: string;
+  side: 'w' | 'b';
+  interval: number; // days until next review
+  repetitions: number; // consecutive successful reviews
+  easeFactor: number; // starts at 2.5, min 1.3
+  nextReview: string; // ISO date string
+  failCount: number;
+  lastResult: Sm2Result;
+  updatedAt: string;
+}
+
+export type BoardThemeId = 'slate' | 'wood' | 'green';
+
+export type CommentFontSizeId = 'sm' | 'md' | 'lg';
+
+export type MasteryStatus = 'unseen' | 'learning' | 'mastered';
+
+export interface LineStudyMeta {
+  mastery?: MasteryStatus;
+  favorite?: boolean;
+  notes?: string;
+  updatedAt?: string;
+}
+
+export interface StudyPreferences {
+  boardTheme?: BoardThemeId;
+  commentFontSize?: CommentFontSizeId;
+  myGamesUsername?: string;
+}
+
+export interface OutlineKeyMove {
+  jugada: string;
+  razon: string;
+  cita: string;
+}
+
+export interface OutlineSheetData {
+  resumen: string;
+  jugadasClave: OutlineKeyMove[];
+  planesBlancas: string[];
+  planesNegras: string[];
+  erroresATenerEnCuenta: string[];
+  transposicionesMencionadas: string[];
+}
+
+export interface OutlineSheet extends OutlineSheetData {
+  lineId: string;
+  manualNotes: string;
+  generatedAt: string;
+  updatedAt: string;
+  model?: string;
+}
+
+export type MyGameColor = 'w' | 'b';
+
+export interface MyGameMove {
+  plyIndex: number;
+  moveNumber: number;
+  turn: 'w' | 'b';
+  san: string;
+  uci: string;
+  from: string;
+  to: string;
+  promotion?: string;
+  fenBefore: string;
+  fenAfter: string;
+}
+
+export interface MyGameRecord {
+  id: string;
+  event: string;
+  site?: string;
+  date: string;
+  white: string;
+  black: string;
+  result: string;
+  eco?: string;
+  opening?: string;
+  startingFen: string;
+  userColor: MyGameColor | null;
+  pgn: string;
+  moves: MyGameMove[];
+  importedAt: string;
+}
+
+export interface LastOpenedState {
+  lineId: string;
+  nodeId?: string | null;
+  openedAt: string;
+}
+
 export interface DatabaseState {
   version: number;
   sources: BookSource[];
   lines: ImportedLine[];
   chapters?: ChapterRecord[];
   bookMeta?: Record<string, BookProcessingMeta>;
+  trainingProgress?: Record<string, TrainingProgressEntry>;
+  lineMeta?: Record<string, LineStudyMeta>;
+  outlineSheets?: Record<string, OutlineSheet>;
+  sm2Records?: Record<string, Sm2Record>;
+  preferences?: StudyPreferences;
+  lastOpened?: LastOpenedState;
 }
 
 export type DocumentFormat = 'pdf_text' | 'pdf_scanned' | 'epub' | 'manual_text' | 'unknown';
@@ -391,6 +506,7 @@ export interface ChapterRecord {
   mainlineSelections?: Record<string, string>;
   validationReport?: IntegrityReport;
   manualNotes?: string;
+  extractionMethod?: 'ocr' | 'vision';
   importedLineIds: string[];
   updatedAt: string;
 }
@@ -411,4 +527,4 @@ export interface PathStep {
   isDocumented: boolean;
 }
 
-export type AppView = 'study' | 'library' | 'sources' | 'import';
+export type AppView = 'home' | 'study' | 'search' | 'train' | 'practice' | 'my-games' | 'library' | 'sources' | 'import';

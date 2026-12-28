@@ -2,14 +2,20 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Chess } from 'chess.js';
 import type {
   AppView,
+  BoardThemeId,
   BookProcessingMeta,
   BookSource,
   ChapterRecord,
+  CommentFontSizeId,
   ContinuationGroup,
   DatabaseState,
   ImportedLine,
+  LineStudyMeta,
+  MyGameColor,
+  MyGameRecord,
   PathStep,
   PositionEntry,
+  Sm2Record,
   VariationNode,
 } from './types/database';
 import {
@@ -25,26 +31,59 @@ import {
   variationNodesToPath,
 } from './lib/databaseIndex';
 import { findNodePathInLine, parsePgnText } from './lib/pgnParser';
+import { mergeLinesByChapter, resolveTargetInUnifiedLines } from './lib/chapterTreeMerger';
+import { promoteVariationInDatabaseLines } from './lib/promoteVariation';
+import {
+  countSubtreeMoves,
+  deleteVariationFromDatabaseLines,
+  findNodeWithContext,
+} from './lib/deleteVariation';
+import { prioritizePositionRecordForActiveLine } from './lib/studyContinuationPriority';
 import { DEMO_TEST_PGN } from './data/demoPgn';
 import {
+  deleteMyGameAsync,
+  deleteSm2RecordsByKeysAsync,
   exportDatabaseAsJson,
   loadDatabaseState,
-  saveDatabaseState,
+  loadDatabaseStateAsync,
+  loadMyGamesAsync,
+  loadSm2RecordsAsync,
+  mergeDatabaseBackup,
+  mergeMyGames,
+  mergeSm2Records,
+  parseBackupWithMyGames,
+  saveDatabaseStateAsync,
+  saveMyGameAsync,
+  saveMyGamesBulkAsync,
+  saveSm2RecordAsync,
+  saveSm2RecordsBulkAsync,
+  updateNodeSourceIdRecursive,
 } from './lib/storage';
 import { TopBar } from './components/TopBar';
+import { HomeView } from './components/HomeView';
+import { LibraryHubView } from './components/LibraryHubView';
 import { SequenceSearch } from './components/SequenceSearch';
 import { VariationTree } from './components/VariationTree';
+import type { ChapterEntryRenamePatch } from './components/LineHierarchySelector';
 import { StudyBoard } from './components/StudyBoard';
 import { InfoPanel } from './components/InfoPanel';
 import { SourcesView } from './components/SourcesView';
 import { ImportView } from './components/ImportModal';
 import { MarinLibraryView } from './components/MarinLibraryView';
+import { SearchView } from './components/SearchView';
+import { TrainView, type TrainLaunchTarget } from './components/TrainView';
+import { PracticeAiView } from './components/PracticeAiView';
+import { MyGamesView } from './components/MyGamesView';
 
 type MobilePane = 'board' | 'tree' | 'info';
 
 export default function App() {
   const [db, setDb] = useState<DatabaseState>(() => loadDatabaseState());
-  const [activeView, setActiveView] = useState<AppView>('study');
+  const [myGames, setMyGames] = useState<MyGameRecord[]>([]);
+  const [sm2Records, setSm2Records] = useState<Record<string, Sm2Record>>({});
+  const [isHydrated, setIsHydrated] = useState<boolean>(false);
+  const [storageBackend, setStorageBackend] = useState<'indexeddb' | 'localstorage' | 'memory'>('indexeddb');
+  const [activeView, setActiveView] = useState<AppView>('home');
   const [importTargetSourceId, setImportTargetSourceId] = useState<string>('marin-vol-1');
   const [activeSourceFilter, setActiveSourceFilter] = useState<Set<string>>(
     () => new Set(db.sources.map((s) => s.id))
@@ -55,11 +94,37 @@ export default function App() {
   const [path, setPath] = useState<PathStep[]>([]);
   const [currentStepIndex, setCurrentStepIndex] = useState<number>(-1);
   const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
+  const [activeLineId, setActiveLineId] = useState<string | null>(null);
   const [orientation, setOrientation] = useState<'white' | 'black'>('white');
   const [showContinuationArrows, setShowContinuationArrows] = useState<boolean>(true);
   const [sequenceError, setSequenceError] = useState<string | null>(null);
+  const [pendingDeleteTarget, setPendingDeleteTarget] = useState<{
+    node: VariationNode;
+    line: ImportedLine;
+    moveLabel: string;
+    descendantsCount: number;
+    totalCount: number;
+  } | null>(null);
   const [mobilePane, setMobilePane] = useState<MobilePane>('board');
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [trainLaunchTarget, setTrainLaunchTarget] = useState<TrainLaunchTarget | null>(null);
+  const [searchInitialVolumeId, setSearchInitialVolumeId] = useState<string | null>(null);
+
+  const boardTheme: BoardThemeId = db.preferences?.boardTheme ?? 'slate';
+  const commentFontSize: CommentFontSizeId = db.preferences?.commentFontSize ?? 'md';
+
+  // Unified Lichess-style chapter trees (1 chapter = 1 recursive tree; 0-move entries hidden)
+  const unifiedStudyLines = useMemo(() => mergeLinesByChapter(db.lines), [db.lines]);
+
+  const activeLine = useMemo(
+    () =>
+      activeLineId
+        ? unifiedStudyLines.find((l) => l.id === activeLineId) ??
+          db.lines.find((l) => l.id === activeLineId) ??
+          null
+        : null,
+    [unifiedStudyLines, db.lines, activeLineId]
+  );
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -67,19 +132,50 @@ export default function App() {
 
   useEffect(() => {
     if (!toastMessage) return;
-    const t = window.setTimeout(() => setToastMessage(null), 3200);
+    const t = window.setTimeout(() => setToastMessage(null), 3600);
     return () => window.clearTimeout(t);
   }, [toastMessage]);
 
-  // Persist database automatically in localStorage
+  // Hydrate database from IndexedDB on mount (migrating legacy localStorage automatically)
   useEffect(() => {
-    saveDatabaseState(db);
-  }, [db]);
+    let cancelled = false;
+    void Promise.all([
+      loadDatabaseStateAsync(),
+      loadMyGamesAsync(),
+      loadSm2RecordsAsync(),
+    ]).then(([{ state, backend, migratedFromLocalStorage }, loadedGames, loadedSm2]) => {
+      if (cancelled) return;
+      setDb(state);
+      setMyGames(loadedGames);
+      setSm2Records(loadedSm2);
+      setActiveSourceFilter(new Set(state.sources.map((s) => s.id)));
+      setStorageBackend(backend);
+      setIsHydrated(true);
+      if (migratedFromLocalStorage) {
+        showToast('Datos migrados automáticamente a IndexedDB.');
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [showToast]);
 
-  // Build transposition-aware index across all active sources
+  // Persist database automatically in IndexedDB only AFTER initial hydration
+  useEffect(() => {
+    if (!isHydrated) return;
+    void saveDatabaseStateAsync(db);
+  }, [db, isHydrated]);
+
+  // Build transposition-aware index across all unified study chapters in active sources
   const index = useMemo(
-    () => buildDatabaseIndex(db.sources, db.lines, activeSourceFilter),
-    [db.sources, db.lines, activeSourceFilter]
+    () => buildDatabaseIndex(db.sources, unifiedStudyLines, activeSourceFilter),
+    [db.sources, unifiedStudyLines, activeSourceFilter]
+  );
+
+  // Full index across ALL loaded sources for comparing "Mis partidas" regardless of Study sidebar filters
+  const fullRepertoireIndex = useMemo(
+    () => buildDatabaseIndex(db.sources, unifiedStudyLines, new Set(db.sources.map((s) => s.id))),
+    [db.sources, unifiedStudyLines]
   );
 
   const annotatedPath = useMemo(
@@ -99,12 +195,32 @@ export default function App() {
     [currentFen]
   );
 
-  const positionRecord = useMemo(
+  const rawPositionRecord = useMemo(
     () => queryPosition(index, currentFen),
     [index, currentFen]
   );
 
-  // Sync activeNodeId when jumping along the path via arrows/breadcrumb
+  const prioritizedPosition = useMemo(
+    () => prioritizePositionRecordForActiveLine(rawPositionRecord, activeLine, activeNodeId),
+    [rawPositionRecord, activeLine, activeNodeId]
+  );
+
+  const positionRecord = prioritizedPosition.record;
+
+  const activeChapterContinuationUcis = useMemo(() => {
+    const set = new Set<string>();
+    for (const [uci, info] of prioritizedPosition.metaByUci.entries()) {
+      if (info.isFromActiveChapter) set.add(uci);
+    }
+    return set;
+  }, [prioritizedPosition.metaByUci]);
+
+  const globalPositionRecord = useMemo(
+    () => queryPosition(fullRepertoireIndex, currentFen),
+    [fullRepertoireIndex, currentFen]
+  );
+
+  // Sync activeNodeId & activeLineId when jumping along the path via arrows/breadcrumb/sequence search
   const syncActiveNodeForStep = useCallback(
     (steps: PathStep[], stepIdx: number) => {
       if (stepIdx < 0) {
@@ -114,14 +230,24 @@ export default function App() {
       const step = steps[stepIdx];
       if (step?.nodeId && index.nodeById.has(step.nodeId)) {
         setActiveNodeId(step.nodeId);
+        const ownerLine = index.nodeToLine.get(step.nodeId);
+        if (ownerLine) setActiveLineId(ownerLine.id);
         return;
       }
-      // Fallback: pick first documented arriving node matching this FEN
+      // Fallback: prefer documented arriving node in the active line, otherwise first match
       const posRec = queryPosition(index, step.fullFenAfter);
-      const firstArrivingNode = posRec.arrivingEntries.find((e) => e.node !== null)?.node;
-      setActiveNodeId(firstArrivingNode?.id ?? null);
+      const firstArrivingEntry =
+        (activeLineId
+          ? posRec.arrivingEntries.find(
+              (e) => e.node !== null && e.line.id === activeLineId
+            )
+          : undefined) ?? posRec.arrivingEntries.find((e) => e.node !== null);
+      setActiveNodeId(firstArrivingEntry?.node?.id ?? null);
+      if (firstArrivingEntry?.line) {
+        setActiveLineId(firstArrivingEntry.line.id);
+      }
     },
-    [index]
+    [index, activeLineId]
   );
 
   // Handlers
@@ -138,6 +264,118 @@ export default function App() {
     setActiveSourceFilter(new Set(db.sources.map((s) => s.id)));
   };
 
+  const recordLastOpened = useCallback((lineId: string, nodeId: string | null) => {
+    setDb((prev) => ({
+      ...prev,
+      lastOpened: {
+        lineId,
+        nodeId,
+        openedAt: new Date().toISOString(),
+      },
+    }));
+  }, []);
+
+  const handleUpdateLineStudyMeta = useCallback(
+    (lineId: string, patch: Partial<LineStudyMeta>) => {
+      setDb((prev) => {
+        const existing = prev.lineMeta?.[lineId] ?? {};
+        return {
+          ...prev,
+          lineMeta: {
+            ...(prev.lineMeta ?? {}),
+            [lineId]: {
+              ...existing,
+              ...patch,
+              updatedAt: new Date().toISOString(),
+            },
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const handleSaveSm2Record = useCallback((record: Sm2Record) => {
+    setSm2Records((prev) => ({
+      ...prev,
+      [record.key]: record,
+    }));
+    void saveSm2RecordAsync(record);
+  }, []);
+
+  const handleChangeBoardTheme = useCallback((theme: BoardThemeId) => {
+    setDb((prev) => ({
+      ...prev,
+      preferences: {
+        ...(prev.preferences ?? {}),
+        boardTheme: theme,
+      },
+    }));
+  }, []);
+
+  const handleChangeCommentFontSize = useCallback((size: CommentFontSizeId) => {
+    setDb((prev) => ({
+      ...prev,
+      preferences: {
+        ...(prev.preferences ?? {}),
+        commentFontSize: size,
+      },
+    }));
+  }, []);
+
+  const handleChangeMyGamesUsername = useCallback((nextUsername: string) => {
+    setDb((prev) => ({
+      ...prev,
+      preferences: {
+        ...(prev.preferences ?? {}),
+        myGamesUsername: nextUsername,
+      },
+    }));
+  }, []);
+
+  const handleImportMyGames = useCallback(
+    async (incomingGames: MyGameRecord[]): Promise<{ added: number; skipped: number }> => {
+      const { merged, added, skippedDuplicates } = mergeMyGames(myGames, incomingGames);
+      setMyGames(merged);
+      const existingIds = new Set(myGames.map((g) => g.id));
+      const newOnes = merged.filter((g) => !existingIds.has(g.id));
+      if (newOnes.length > 0) {
+        await saveMyGamesBulkAsync(newOnes);
+      }
+      if (added > 0) {
+        showToast(`${added} ${added === 1 ? 'partida guardada' : 'partidas guardadas'} en Mis partidas.`);
+      }
+      return { added, skipped: skippedDuplicates };
+    },
+    [myGames, showToast]
+  );
+
+  const handleUpdateMyGameColor = useCallback(
+    async (gameId: string, color: MyGameColor | null) => {
+      let updatedRecord: MyGameRecord | null = null;
+      setMyGames((prev) =>
+        prev.map((g) => {
+          if (g.id !== gameId) return g;
+          updatedRecord = { ...g, userColor: color };
+          return updatedRecord;
+        })
+      );
+      if (updatedRecord) {
+        await saveMyGameAsync(updatedRecord);
+      }
+    },
+    []
+  );
+
+  const handleDeleteMyGame = useCallback(
+    async (gameId: string) => {
+      setMyGames((prev) => prev.filter((g) => g.id !== gameId));
+      await deleteMyGameAsync(gameId);
+      showToast('Partida eliminada de Mis partidas.');
+    },
+    [showToast]
+  );
+
   const handleSelectNode = (node: VariationNode, line: ImportedLine) => {
     const nodePath = findNodePathInLine(line, node.id);
     if (!nodePath) return;
@@ -146,8 +384,10 @@ export default function App() {
     setPath(steps);
     setCurrentStepIndex(steps.length - 1);
     setActiveNodeId(node.id);
+    setActiveLineId(line.id);
     setSequenceError(null);
     setMobilePane('board');
+    recordLastOpened(line.id, node.id);
   };
 
   const handleSelectLineRoot = (line: ImportedLine) => {
@@ -155,8 +395,10 @@ export default function App() {
     setPath([]);
     setCurrentStepIndex(-1);
     setActiveNodeId(null);
+    setActiveLineId(line.id);
     setSequenceError(null);
     setMobilePane('board');
+    recordLastOpened(line.id, null);
   };
 
   const handleMakeMove = useCallback(
@@ -215,13 +457,17 @@ export default function App() {
         setPath(newPath);
         setCurrentStepIndex(newPath.length - 1);
         setActiveNodeId(chosenNodeId ?? null);
+        if (chosenNodeId) {
+          const ownerLine = index.nodeToLine.get(chosenNodeId);
+          if (ownerLine) setActiveLineId(ownerLine.id);
+        }
         setSequenceError(null);
         return true;
       } catch {
         return false;
       }
     },
-    [currentFen, path, currentStepIndex, positionRecord, activeNodeId, syncActiveNodeForStep]
+    [currentFen, path, currentStepIndex, positionRecord, activeNodeId, syncActiveNodeForStep, index]
   );
 
   const handlePlayContinuation = (cont: ContinuationGroup) => {
@@ -264,6 +510,7 @@ export default function App() {
     setPath(newPath);
     setCurrentStepIndex(newPath.length - 1);
     setActiveNodeId(preferredEntry.node.id);
+    setActiveLineId(preferredEntry.line.id);
     setSequenceError(null);
     setMobilePane('board');
   };
@@ -358,6 +605,14 @@ export default function App() {
         return;
       }
 
+      if (pendingDeleteTarget) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setPendingDeleteTarget(null);
+        }
+        return;
+      }
+
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
         handleGoBack();
@@ -378,33 +633,37 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeView, handleGoBack, handleGoForward, handleGoFirst, handleGoEnd]);
+  }, [activeView, pendingDeleteTarget, handleGoBack, handleGoForward, handleGoFirst, handleGoEnd]);
 
   // Import / Edit / Delete actions
   const handleImportLines = (newLines: ImportedLine[]) => {
+    const unifiedNew = mergeLinesByChapter(newLines);
+    const toStore = unifiedNew.length > 0 ? unifiedNew : newLines;
+
     setDb((prev) => ({
       ...prev,
-      lines: [...prev.lines, ...newLines],
+      lines: [...prev.lines, ...toStore],
     }));
 
     // Ensure target source filter is enabled so the user immediately sees imported lines
     setActiveSourceFilter((prev) => {
       const next = new Set(prev);
-      for (const l of newLines) next.add(l.sourceId);
+      for (const l of toStore) next.add(l.sourceId);
       return next;
     });
 
-    if (newLines[0]) {
-      setStartingFen(newLines[0].startingFen);
+    if (toStore[0]) {
+      setStartingFen(toStore[0].startingFen);
       setPath([]);
       setCurrentStepIndex(-1);
       setActiveNodeId(null);
+      setActiveLineId(toStore[0].id);
     }
 
     setActiveView('study');
     showToast(
-      `Se han incorporado ${newLines.length} ${
-        newLines.length === 1 ? 'entrada' : 'entradas'
+      `Se han incorporado ${toStore.length} ${
+        toStore.length === 1 ? 'capítulo' : 'capítulos'
       } a la base de datos.`
     );
   };
@@ -441,12 +700,362 @@ export default function App() {
     showToast('Procedencia editorial actualizada.');
   };
 
+  const handlePromoteVariation = useCallback(
+    (node: VariationNode, line: ImportedLine) => {
+      const { nextDbLines, changed, promotedLine } = promoteVariationInDatabaseLines(
+        db.lines,
+        line,
+        node.id
+      );
+      if (!changed || !promotedLine) return;
+
+      setDb((prev) => ({
+        ...prev,
+        lines: nextDbLines,
+      }));
+
+      const nodePath = findNodePathInLine(promotedLine, node.id);
+      if (nodePath) {
+        const steps = variationNodesToPath(nodePath);
+        setStartingFen(promotedLine.startingFen);
+        setPath(steps);
+        setCurrentStepIndex(steps.length - 1);
+        setActiveNodeId(node.id);
+        setActiveLineId(promotedLine.id);
+        recordLastOpened(promotedLine.id, node.id);
+      }
+
+      showToast('Variante convertida en línea principal.');
+    },
+    [db.lines, recordLastOpened, showToast]
+  );
+
+  const executeDeleteFromHere = useCallback(
+    (node: VariationNode, line: ImportedLine) => {
+      const moveLabel =
+        node.turn === 'w'
+          ? `${node.moveNumber}. ${node.san}`
+          : `${node.moveNumber}... ${node.san}`;
+
+      const result = deleteVariationFromDatabaseLines(
+        db.lines,
+        line,
+        node.id,
+        sm2Records
+      );
+      if (!result.changed) return;
+
+      setDb((prev) => ({
+        ...prev,
+        lines: result.nextDbLines,
+      }));
+
+      if (result.orphanedSm2Keys.length > 0) {
+        setSm2Records((prev) => {
+          const next = { ...prev };
+          for (const k of result.orphanedSm2Keys) delete next[k];
+          return next;
+        });
+        void deleteSm2RecordsByKeysAsync(result.orphanedSm2Keys);
+      }
+
+      const activeWasDeleted =
+        activeLineId === line.id &&
+        activeNodeId !== null &&
+        result.deletedIds.has(activeNodeId);
+
+      if (activeWasDeleted) {
+        if (result.nextUnifiedLine && result.fallbackParentNode) {
+          const parentPath = findNodePathInLine(
+            result.nextUnifiedLine,
+            result.fallbackParentNode.id
+          );
+          if (parentPath) {
+            const steps = variationNodesToPath(parentPath);
+            setStartingFen(result.nextUnifiedLine.startingFen);
+            setPath(steps);
+            setCurrentStepIndex(steps.length - 1);
+            setActiveNodeId(result.fallbackParentNode.id);
+            setActiveLineId(result.nextUnifiedLine.id);
+            recordLastOpened(result.nextUnifiedLine.id, result.fallbackParentNode.id);
+          }
+        } else {
+          // Deleted a root first move (or emptied the chapter): move cursor to starting root
+          const fen = result.nextUnifiedLine?.startingFen ?? line.startingFen;
+          const nextLineId = result.nextUnifiedLine?.id ?? null;
+          setStartingFen(fen);
+          setPath([]);
+          setCurrentStepIndex(-1);
+          setActiveNodeId(null);
+          setActiveLineId(nextLineId);
+          if (nextLineId) {
+            recordLastOpened(nextLineId, null);
+          }
+        }
+      }
+
+      const sm2Note =
+        result.orphanedSm2Keys.length > 0
+          ? ` (${result.orphanedSm2Keys.length} ${result.orphanedSm2Keys.length === 1 ? 'tarjeta SM-2 limpiada' : 'tarjetas SM-2 limpiadas'})`
+          : '';
+      showToast(
+        result.totalDeletedMoves === 1
+          ? `Jugada ${moveLabel} eliminada${sm2Note}.`
+          : `Eliminada ${moveLabel} y ${result.totalDeletedMoves - 1} ${result.totalDeletedMoves - 1 === 1 ? 'siguiente' : 'siguientes'}${sm2Note}.`
+      );
+    },
+    [db.lines, sm2Records, activeLineId, activeNodeId, recordLastOpened, showToast]
+  );
+
+  const handleRequestDeleteFromHere = useCallback(
+    (node: VariationNode, line: ImportedLine) => {
+      const { totalMoves, descendantsCount } = countSubtreeMoves(node);
+      if (descendantsCount === 0) {
+        executeDeleteFromHere(node, line);
+        return;
+      }
+      const moveLabel =
+        node.turn === 'w'
+          ? `${node.moveNumber}. ${node.san}`
+          : `${node.moveNumber}... ${node.san}`;
+      setPendingDeleteTarget({
+        node,
+        line,
+        moveLabel,
+        descendantsCount,
+        totalCount: totalMoves,
+      });
+    },
+    [executeDeleteFromHere]
+  );
+
+  const canDeleteCurrentMove = useMemo(() => {
+    if (currentStepIndex < 0 || !activeLine || !activeNodeId) return false;
+    return Boolean(findNodeWithContext(activeLine, activeNodeId));
+  }, [currentStepIndex, activeLine, activeNodeId]);
+
+  const handleDeleteCurrentMoveFromBar = useCallback(() => {
+    if (!activeLine || !activeNodeId) return;
+    const ctx = findNodeWithContext(activeLine, activeNodeId);
+    if (!ctx) return;
+    handleRequestDeleteFromHere(ctx.node, activeLine);
+  }, [activeLine, activeNodeId, handleRequestDeleteFromHere]);
+
   const handleDeleteLine = (lineId: string) => {
     setDb((prev) => ({
       ...prev,
       lines: prev.lines.filter((l) => l.id !== lineId),
     }));
     showToast('Entrada eliminada de la base.');
+  };
+
+  const collectMatchingRawLineIds = (
+    allLines: ImportedLine[],
+    targets: ImportedLine[]
+  ): Set<string> => {
+    const normalizeChapterKey = (val: string) =>
+      val
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const targetIdSet = new Set(targets.map((t) => t.id));
+    const targetSignatures = new Set(
+      targets.map((t) => {
+        const ch = normalizeChapterKey(t.provenance.chapter || t.title || 'Sin capítulo');
+        const fen = normalizeFen(t.normalizedStartingFen || t.startingFen);
+        return `${t.sourceId}::${ch}::${fen}`;
+      })
+    );
+
+    const matchedIds = new Set<string>();
+    for (const line of allLines) {
+      if (targetIdSet.has(line.id)) {
+        matchedIds.add(line.id);
+        continue;
+      }
+      const ch = normalizeChapterKey(line.provenance.chapter || line.title || 'Sin capítulo');
+      const fen = normalizeFen(line.normalizedStartingFen || line.startingFen);
+      if (targetSignatures.has(`${line.sourceId}::${ch}::${fen}`)) {
+        matchedIds.add(line.id);
+      }
+    }
+    return matchedIds;
+  };
+
+  const handleRenameChapterLines = (
+    targetLines: ImportedLine[],
+    patch: ChapterEntryRenamePatch
+  ) => {
+    if (targetLines.length === 0) return;
+    const matchedIds = collectMatchingRawLineIds(db.lines, targetLines);
+    if (matchedIds.size === 0) return;
+
+    const now = new Date().toISOString();
+    const shouldRenameTitle = patch.isSingleEntry || targetLines.length === 1;
+
+    setDb((prev) => {
+      const nextLines = prev.lines.map((line) => {
+        if (!matchedIds.has(line.id)) return line;
+        return {
+          ...line,
+          sourceId: patch.sourceId,
+          title: shouldRenameTitle ? patch.chapterLabel : line.title,
+          headers: {
+            ...line.headers,
+            Chapter: patch.chapterLabel,
+          },
+          provenance: {
+            ...line.provenance,
+            sourceId: patch.sourceId,
+            chapter: patch.chapterLabel,
+          },
+          rootNodes: updateNodeSourceIdRecursive(line.rootNodes, patch.sourceId),
+        };
+      });
+
+      const nextChapters = (prev.chapters ?? []).map((ch) => {
+        const linkedIds = ch.importedLineIds ?? [];
+        if (linkedIds.length === 0) return ch;
+        const allLinkedMatched = linkedIds.every((id) => matchedIds.has(id));
+        if (!allLinkedMatched) return ch;
+        return {
+          ...ch,
+          bookId: patch.sourceId,
+          number: patch.chapterNumber || ch.number,
+          title: patch.chapterTitle || patch.chapterLabel,
+          updatedAt: now,
+        };
+      });
+
+      return {
+        ...prev,
+        lines: nextLines,
+        chapters: nextChapters,
+      };
+    });
+
+    // Ensure the target volume stays visible in the active source filter
+    setActiveSourceFilter((prev) => {
+      if (prev.has(patch.sourceId)) return prev;
+      const next = new Set(prev);
+      next.add(patch.sourceId);
+      return next;
+    });
+
+    showToast(`Entrada actualizada: ${patch.chapterLabel}.`);
+  };
+
+  const handleDeleteChapterLines = (
+    targetLines: ImportedLine[],
+    displayLabel: string
+  ) => {
+    if (targetLines.length === 0) return;
+    const matchedIds = collectMatchingRawLineIds(db.lines, targetLines);
+    if (matchedIds.size === 0) return;
+
+    const nextRawLines = db.lines.filter((l) => !matchedIds.has(l.id));
+    const remainingUnified = mergeLinesByChapter(nextRawLines);
+    const activeLineWasDeleted = Boolean(
+      (activeLineId && matchedIds.has(activeLineId)) ||
+        (activeNodeId &&
+          (() => {
+            const owner = index.nodeToLine.get(activeNodeId);
+            return owner ? matchedIds.has(owner.id) : false;
+          })())
+    );
+
+    const nextFallbackLine =
+      remainingUnified.find((l) => activeSourceFilter.has(l.sourceId)) ??
+      remainingUnified[0] ??
+      null;
+
+    setDb((prev) => {
+      const filteredLines = prev.lines.filter((l) => !matchedIds.has(l.id));
+      const nextChapters = (prev.chapters ?? [])
+        .map((ch) => {
+          const prevIds = ch.importedLineIds ?? [];
+          if (!prevIds.some((id) => matchedIds.has(id))) return ch;
+          const remainingIds = prevIds.filter((id) => !matchedIds.has(id));
+          return {
+            ...ch,
+            importedLineIds: remainingIds,
+            updatedAt: new Date().toISOString(),
+          };
+        })
+        .filter((ch) => {
+          const orig = (prev.chapters ?? []).find((o) => o.id === ch.id);
+          const hadLinks = (orig?.importedLineIds ?? []).length > 0;
+          const nowEmpty = (ch.importedLineIds ?? []).length === 0;
+          return !(hadLinks && nowEmpty);
+        });
+
+      const nextLineMeta = { ...(prev.lineMeta ?? {}) };
+      const nextOutlineSheets = { ...(prev.outlineSheets ?? {}) };
+      for (const id of matchedIds) {
+        delete nextLineMeta[id];
+        delete nextOutlineSheets[id];
+      }
+
+      const nextLastOpened =
+        prev.lastOpened && matchedIds.has(prev.lastOpened.lineId)
+          ? nextFallbackLine
+            ? {
+                lineId: nextFallbackLine.id,
+                nodeId: null,
+                openedAt: new Date().toISOString(),
+              }
+            : undefined
+          : prev.lastOpened;
+
+      return {
+        ...prev,
+        lines: filteredLines,
+        chapters: nextChapters,
+        lineMeta: nextLineMeta,
+        outlineSheets: nextOutlineSheets,
+        lastOpened: nextLastOpened,
+      };
+    });
+
+    const sm2KeysToDelete = Object.values(sm2Records)
+      .filter((r) => matchedIds.has(r.lineId))
+      .map((r) => r.key);
+    if (sm2KeysToDelete.length > 0) {
+      setSm2Records((prev) => {
+        const next = { ...prev };
+        for (const k of sm2KeysToDelete) delete next[k];
+        return next;
+      });
+      void deleteSm2RecordsByKeysAsync(sm2KeysToDelete);
+    }
+
+    if (activeLineWasDeleted) {
+      if (nextFallbackLine) {
+        setStartingFen(nextFallbackLine.startingFen);
+        setPath([]);
+        setCurrentStepIndex(-1);
+        setActiveNodeId(null);
+        setActiveLineId(nextFallbackLine.id);
+        setActiveSourceFilter((prev) => {
+          if (prev.has(nextFallbackLine.sourceId)) return prev;
+          const next = new Set(prev);
+          next.add(nextFallbackLine.sourceId);
+          return next;
+        });
+      } else {
+        setStartingFen(STANDARD_STARTING_FEN);
+        setPath([]);
+        setCurrentStepIndex(-1);
+        setActiveNodeId(null);
+        setActiveLineId(null);
+      }
+      setSequenceError(null);
+    }
+
+    showToast(`Capítulo eliminado de IndexedDB: ${displayLabel}.`);
   };
 
   const handleRemoveDemoLines = () => {
@@ -481,20 +1090,97 @@ export default function App() {
   const handleImportDatabaseJson = async (file: File) => {
     try {
       const text = await file.text();
-      const parsed = JSON.parse(text) as DatabaseState;
-      if (!parsed || !Array.isArray(parsed.sources) || !Array.isArray(parsed.lines)) {
-        showToast('El archivo JSON no tiene un formato válido.');
-        return;
+      const {
+        state: parsed,
+        myGames: incomingGames,
+        sm2Records: incomingSm2,
+      } = parseBackupWithMyGames(text);
+      const { merged, stats } = mergeDatabaseBackup(db, parsed);
+      setDb(merged);
+      setActiveSourceFilter(new Set(merged.sources.map((s) => s.id)));
+      let gamesNote = '';
+      if (incomingGames.length > 0) {
+        const gameMerge = mergeMyGames(myGames, incomingGames);
+        setMyGames(gameMerge.merged);
+        const existingIds = new Set(myGames.map((g) => g.id));
+        const newOnes = gameMerge.merged.filter((g) => !existingIds.has(g.id));
+        if (newOnes.length > 0) await saveMyGamesBulkAsync(newOnes);
+        gamesNote = `, ${gameMerge.added} partida(s) propia(s) añadida(s)`;
       }
-      setDb(parsed);
-      setActiveSourceFilter(new Set(parsed.sources.map((s) => s.id)));
-      setStartingFen(STANDARD_STARTING_FEN);
-      setPath([]);
-      setCurrentStepIndex(-1);
-      setActiveNodeId(null);
-      showToast('Copia de seguridad restaurada correctamente.');
-    } catch {
-      showToast('No se pudo leer el archivo JSON.');
+      let sm2Note = '';
+      if (Object.keys(incomingSm2).length > 0) {
+        const sm2Merge = mergeSm2Records(sm2Records, incomingSm2);
+        setSm2Records(sm2Merge.merged);
+        const changed = Object.values(sm2Merge.merged).filter(
+          (rec) => sm2Records[rec.key]?.updatedAt !== rec.updatedAt
+        );
+        if (changed.length > 0) await saveSm2RecordsBulkAsync(changed);
+        if (sm2Merge.added + sm2Merge.updated > 0) {
+          sm2Note = `, ${sm2Merge.added + sm2Merge.updated} registro(s) SM-2`;
+        }
+      }
+      const msg = `Copia restaurada: ${stats.addedChapters} capítulo(s) añadido(s), ${stats.updatedChapters} actualizado(s), ${stats.skippedDuplicateChapters} duplicado(s) omitido(s)${gamesNote}${sm2Note}.`;
+      showToast(msg);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'No se pudo leer el archivo JSON.');
+    }
+  };
+
+  const handleExportLibraryBackup = () => {
+    exportDatabaseAsJson(db, myGames, sm2Records);
+    const totalChapters = (db.chapters ?? []).length;
+    showToast(
+      `Copia de seguridad exportada (${totalChapters} capítulo(s), ${db.lines.length} línea(s), ${myGames.length} partida(s) propia(s) y ${Object.keys(sm2Records).length} SM-2).`
+    );
+  };
+
+  const handleImportLibraryBackup = async (
+    file: File
+  ): Promise<{ ok: boolean; message: string }> => {
+    try {
+      const text = await file.text();
+      const {
+        state: parsed,
+        myGames: incomingGames,
+        sm2Records: incomingSm2,
+      } = parseBackupWithMyGames(text);
+      const { merged, stats } = mergeDatabaseBackup(db, parsed);
+      setDb(merged);
+      setActiveSourceFilter(new Set(merged.sources.map((s) => s.id)));
+      const parts: string[] = [];
+      parts.push(`${stats.addedChapters} capítulo(s) añadido(s)`);
+      if (stats.updatedChapters > 0) parts.push(`${stats.updatedChapters} actualizado(s)`);
+      if (stats.skippedDuplicateChapters > 0) {
+        parts.push(`${stats.skippedDuplicateChapters} duplicado(s) omitido(s)`);
+      }
+      if (stats.addedLines > 0) parts.push(`${stats.addedLines} línea(s) PGN añadida(s)`);
+      if (incomingGames.length > 0) {
+        const gameMerge = mergeMyGames(myGames, incomingGames);
+        setMyGames(gameMerge.merged);
+        const existingIds = new Set(myGames.map((g) => g.id));
+        const newOnes = gameMerge.merged.filter((g) => !existingIds.has(g.id));
+        if (newOnes.length > 0) await saveMyGamesBulkAsync(newOnes);
+        parts.push(`${gameMerge.added} partida(s) propia(s) añadida(s)`);
+      }
+      if (Object.keys(incomingSm2).length > 0) {
+        const sm2Merge = mergeSm2Records(sm2Records, incomingSm2);
+        setSm2Records(sm2Merge.merged);
+        const changed = Object.values(sm2Merge.merged).filter(
+          (rec) => sm2Records[rec.key]?.updatedAt !== rec.updatedAt
+        );
+        if (changed.length > 0) await saveSm2RecordsBulkAsync(changed);
+        if (sm2Merge.added + sm2Merge.updated > 0) {
+          parts.push(`${sm2Merge.added + sm2Merge.updated} registro(s) SM-2`);
+        }
+      }
+      const message = `Copia de seguridad restaurada: ${parts.join(', ')}. Total en biblioteca: ${stats.totalChapters} capítulo(s).`;
+      showToast(message);
+      return { ok: true, message };
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'No se pudo importar el archivo JSON de copia de seguridad.';
+      showToast(message);
+      return { ok: false, message };
     }
   };
 
@@ -502,6 +1188,97 @@ export default function App() {
     setImportTargetSourceId(sourceId);
     setActiveView('import');
   };
+
+  const handleOpenSearchResult = (line: ImportedLine, targetNode: VariationNode | null) => {
+    const resolved = resolveTargetInUnifiedLines(unifiedStudyLines, line, targetNode);
+    setActiveSourceFilter((prev) => {
+      if (prev.has(resolved.line.sourceId)) return prev;
+      const next = new Set(prev);
+      next.add(resolved.line.sourceId);
+      return next;
+    });
+    if (resolved.node) {
+      handleSelectNode(resolved.node, resolved.line);
+    } else {
+      handleSelectLineRoot(resolved.line);
+    }
+    setActiveView('study');
+  };
+
+  const handleTrainSearchResult = (
+    line: ImportedLine,
+    targetNode: VariationNode | null,
+    side?: 'w' | 'b'
+  ) => {
+    setTrainLaunchTarget({
+      lineId: line.id,
+      startNodeId: targetNode?.id ?? null,
+      side,
+    });
+    setActiveView('train');
+  };
+
+  const handleOpenLineFromHome = (line: ImportedLine, nodeId?: string | null) => {
+    const rawTarget = nodeId
+      ? findNodePathInLine(line, nodeId)?.slice(-1)[0] ?? null
+      : null;
+    const resolved = resolveTargetInUnifiedLines(unifiedStudyLines, line, rawTarget);
+    setActiveSourceFilter((prev) => {
+      if (prev.has(resolved.line.sourceId)) return prev;
+      const next = new Set(prev);
+      next.add(resolved.line.sourceId);
+      return next;
+    });
+    if (resolved.node) {
+      handleSelectNode(resolved.node, resolved.line);
+      setActiveView('study');
+      return;
+    }
+    handleSelectLineRoot(resolved.line);
+    setActiveView('study');
+  };
+
+  const handleTrainFromHome = (
+    line: ImportedLine,
+    nodeId?: string | null,
+    side?: 'w' | 'b'
+  ) => {
+    setTrainLaunchTarget({
+      lineId: line.id,
+      startNodeId: nodeId ?? null,
+      side,
+    });
+    setActiveView('train');
+  };
+
+  const handleOpenVolumeInSearch = (volumeId: string) => {
+    setSearchInitialVolumeId(volumeId);
+    setActiveView('search');
+  };
+
+  const handleRecordTrainingProgress = useCallback(
+    (entry: { lineId: string; side: 'w' | 'b'; accuracy: number; practicedAt: string }) => {
+      const key = `${entry.lineId}:${entry.side}`;
+      setDb((prev) => {
+        const existing = prev.trainingProgress?.[key];
+        return {
+          ...prev,
+          trainingProgress: {
+            ...(prev.trainingProgress ?? {}),
+            [key]: {
+              lineId: entry.lineId,
+              side: entry.side,
+              lastPracticedAt: entry.practicedAt,
+              bestAccuracy: Math.max(existing?.bestAccuracy ?? 0, entry.accuracy),
+              lastAccuracy: entry.accuracy,
+              attempts: (existing?.attempts ?? 0) + 1,
+            },
+          },
+        };
+      });
+    },
+    []
+  );
 
   // Biblioteca de Marin handlers
   const handleAddBook = (book: BookSource) => {
@@ -619,29 +1396,109 @@ export default function App() {
     showToast('Capítulo eliminado.');
   };
 
+  const handleUpdateChapterMeta = (
+    chapterId: string,
+    patch: {
+      bookId: string;
+      number: string;
+      title: string;
+      startPage: number;
+      endPage: number;
+      printedStartPage: string | null;
+      printedEndPage: string | null;
+    }
+  ) => {
+    const safeStart = Math.max(1, Math.floor(patch.startPage) || 1);
+    const safeEnd = Math.max(safeStart, Math.floor(patch.endPage) || safeStart);
+    const printedLabel =
+      patch.printedStartPage && patch.printedEndPage
+        ? patch.printedStartPage === patch.printedEndPage
+          ? `p. ${patch.printedStartPage}`
+          : `pp. ${patch.printedStartPage}–${patch.printedEndPage}`
+        : patch.printedStartPage
+          ? `p. ${patch.printedStartPage}`
+          : safeStart === safeEnd
+            ? `PDF p. ${safeStart}`
+            : `PDF pp. ${safeStart}–${safeEnd}`;
+    const chapterLabel = `${patch.number.trim() || 'Cap.'} — ${patch.title.trim()}`;
+
+    setDb((prev) => {
+      const target = (prev.chapters ?? []).find((c) => c.id === chapterId);
+      if (!target) return prev;
+      const linkedIds = new Set(target.importedLineIds ?? []);
+      const nextChapters = (prev.chapters ?? []).map((c) =>
+        c.id === chapterId
+          ? {
+              ...c,
+              bookId: patch.bookId,
+              number: patch.number.trim() || c.number,
+              title: patch.title.trim() || c.title,
+              startPage: safeStart,
+              endPage: safeEnd,
+              printedStartPage: patch.printedStartPage,
+              printedEndPage: patch.printedEndPage,
+              updatedAt: new Date().toISOString(),
+            }
+          : c
+      );
+      const nextLines =
+        linkedIds.size > 0
+          ? prev.lines.map((line) => {
+              if (!linkedIds.has(line.id)) return line;
+              return {
+                ...line,
+                sourceId: patch.bookId,
+                rootNodes: updateNodeSourceIdRecursive(line.rootNodes, patch.bookId),
+                provenance: {
+                  ...line.provenance,
+                  sourceId: patch.bookId,
+                  chapter: chapterLabel,
+                  page: printedLabel,
+                },
+              };
+            })
+          : prev.lines;
+      return {
+        ...prev,
+        chapters: nextChapters,
+        lines: nextLines,
+      };
+    });
+    showToast('Datos del capítulo guardados en IndexedDB.');
+  };
+
   const handleCommitChapterToDatabase = (
     chapter: ChapterRecord,
     newLines: ImportedLine[]
   ) => {
+    const unifiedBatch = mergeLinesByChapter(newLines, {
+      forceSingleChapterLabel: `${chapter.number} — ${chapter.title}`,
+    });
+    const finalLines = unifiedBatch.length > 0 ? unifiedBatch : newLines;
+    const syncedChapter: ChapterRecord = {
+      ...chapter,
+      importedLineIds: finalLines.map((l) => l.id),
+    };
+
     setDb((prev) => {
       const existingChapters = prev.chapters ?? [];
-      const prevChapter = existingChapters.find((c) => c.id === chapter.id);
+      const prevChapter = existingChapters.find((c) => c.id === syncedChapter.id);
       const oldLineIds = new Set(prevChapter?.importedLineIds ?? []);
       const filteredOldLines = prev.lines.filter((l) => !oldLineIds.has(l.id));
       const nextChapters = prevChapter
-        ? existingChapters.map((c) => (c.id === chapter.id ? chapter : c))
-        : [...existingChapters, chapter];
+        ? existingChapters.map((c) => (c.id === syncedChapter.id ? syncedChapter : c))
+        : [...existingChapters, syncedChapter];
 
       const mappedBookStatus: BookProcessingMeta['status'] =
-        chapter.status === 'verified' ? 'verified' : 'pending_review';
+        syncedChapter.status === 'verified' ? 'verified' : 'pending_review';
       return {
         ...prev,
         chapters: nextChapters,
-        lines: [...filteredOldLines, ...newLines],
+        lines: [...filteredOldLines, ...finalLines],
         bookMeta: {
           ...(prev.bookMeta ?? {}),
-          [chapter.bookId]: {
-            ...(prev.bookMeta?.[chapter.bookId] ?? { status: mappedBookStatus }),
+          [syncedChapter.bookId]: {
+            ...(prev.bookMeta?.[syncedChapter.bookId] ?? { status: mappedBookStatus }),
             status: mappedBookStatus,
             lastProcessedAt: new Date().toISOString(),
           },
@@ -651,49 +1508,67 @@ export default function App() {
 
     setActiveSourceFilter((prev) => {
       const next = new Set(prev);
-      next.add(chapter.bookId);
+      next.add(syncedChapter.bookId);
       return next;
     });
 
     showToast(
-      chapter.status === 'verified'
-        ? `Capítulo incorporado y verificado (${newLines.length} entrada/s).`
-        : `Capítulo incorporado como pendiente de revisión (${newLines.length} entrada/s).`
+      syncedChapter.status === 'verified'
+        ? `Capítulo incorporado y verificado (${finalLines.length} entrada/s).`
+        : `Capítulo incorporado como pendiente de revisión (${finalLines.length} entrada/s).`
     );
   };
 
+  const isLibraryHubView =
+    activeView === 'library' || activeView === 'sources' || activeView === 'import';
+
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-[#0F1115] text-[#ECEEF2]">
-      <TopBar
-        activeView={activeView}
-        onChangeView={setActiveView}
-        onOpenImport={() => setActiveView('import')}
-      />
+      <TopBar activeView={activeView} onChangeView={setActiveView} />
 
       {/* Mobile Primary View Switcher */}
       <div className="flex shrink-0 items-center gap-1 border-b border-white/[0.08] bg-[#12151B] px-3 py-1.5 sm:hidden">
         {(
           [
+            { id: 'home', label: 'Inicio' },
             { id: 'study', label: 'Estudio' },
+            { id: 'search', label: 'Buscar' },
+            { id: 'train', label: 'Entrenar' },
+            { id: 'practice', label: 'IA' },
+            { id: 'my-games', label: 'Partidas' },
             { id: 'library', label: 'Biblioteca' },
-            { id: 'sources', label: 'Fuentes' },
-            { id: 'import', label: 'Importar' },
           ] as Array<{ id: AppView; label: string }>
-        ).map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            onClick={() => setActiveView(tab.id)}
-            className={`flex-1 rounded px-2 py-1.5 text-[12px] font-medium transition-colors ${
-              activeView === tab.id
-                ? 'bg-[#20242E] text-[#ECEEF2]'
-                : 'text-[#8F98AB]'
-            }`}
-          >
-            {tab.label}
-          </button>
-        ))}
+        ).map((tab) => {
+          const active = tab.id === 'library' ? isLibraryHubView : activeView === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setActiveView(tab.id)}
+              className={`flex-1 rounded px-1.5 py-1.5 text-[12px] font-medium transition-colors ${
+                active ? 'bg-[#20242E] text-[#ECEEF2]' : 'text-[#8F98AB]'
+              }`}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
       </div>
+
+      {activeView === 'home' && (
+        <HomeView
+          sources={db.sources}
+          chapters={db.chapters ?? []}
+          lines={db.lines}
+          trainingProgress={db.trainingProgress ?? {}}
+          lineMeta={db.lineMeta ?? {}}
+          lastOpened={db.lastOpened}
+          onOpenInStudy={handleOpenLineFromHome}
+          onTrainLine={handleTrainFromHome}
+          onOpenVolumeInSearch={handleOpenVolumeInSearch}
+          onOpenLibrary={() => setActiveView('library')}
+        />
+      )}
 
       {activeView === 'study' && (
         <>
@@ -701,7 +1576,7 @@ export default function App() {
           <div className="flex shrink-0 items-center border-b border-white/[0.08] bg-[#15181E] px-3 py-1.5 lg:hidden">
             {(
               [
-                { id: 'tree', label: 'Árbol' },
+                { id: 'tree', label: 'Índice' },
                 { id: 'board', label: 'Tablero' },
                 { id: 'info', label: 'Notas y origen' },
               ] as Array<{ id: MobilePane; label: string }>
@@ -721,8 +1596,8 @@ export default function App() {
             ))}
           </div>
 
-          <main className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[320px_minmax(0,1fr)_360px] xl:grid-cols-[340px_minmax(0,1fr)_390px]">
-            {/* Left Sidebar: Move Sequence Search + Hierarchical Variation Tree */}
+          <main className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[268px_minmax(0,1fr)_280px] xl:grid-cols-[288px_minmax(0,1fr)_300px]">
+            {/* Always-visible compact Variation Tree on desktop */}
             <aside
               className={`${
                 mobilePane === 'tree' ? 'flex' : 'hidden'
@@ -734,20 +1609,35 @@ export default function App() {
                 onClearError={() => setSequenceError(null)}
               />
               <VariationTree
-                lines={db.lines}
+                lines={unifiedStudyLines}
                 sources={db.sources}
                 index={index}
                 activeNodeId={activeNodeId}
+                activeLineId={activeLineId}
                 currentNormalizedFen={currentNormalizedFen}
                 activeSourceFilter={activeSourceFilter}
+                canGoBack={currentStepIndex >= 0}
+                canGoForward={
+                  currentStepIndex < path.length - 1 ||
+                  positionRecord.continuations.length > 0
+                }
+                canGoEnd={currentStepIndex < path.length - 1}
                 onToggleSourceFilter={handleToggleSourceFilter}
                 onSelectAllSources={handleSelectAllSources}
                 onSelectNode={handleSelectNode}
                 onSelectLineRoot={handleSelectLineRoot}
+                onRenameLines={handleRenameChapterLines}
+                onDeleteLines={handleDeleteChapterLines}
+                onPromoteVariation={handlePromoteVariation}
+                onRequestDeleteFromHere={handleRequestDeleteFromHere}
+                onGoFirst={handleGoFirst}
+                onGoBack={handleGoBack}
+                onGoForward={handleGoForward}
+                onGoEnd={handleGoEnd}
               />
             </aside>
 
-            {/* Center Anchor: Interactive Chessboard */}
+            {/* Dominant Center Anchor: Interactive Chessboard */}
             <section
               className={`${
                 mobilePane === 'board' ? 'flex' : 'hidden'
@@ -758,8 +1648,18 @@ export default function App() {
                 path={annotatedPath}
                 currentStepIndex={currentStepIndex}
                 positionRecord={positionRecord}
+                globalPositionRecord={globalPositionRecord}
+                activeChapterContinuationUcis={
+                  prioritizedPosition.hasActiveChapterMoves
+                    ? activeChapterContinuationUcis
+                    : undefined
+                }
+                activeLineId={activeLineId}
+                activeNodeId={activeNodeId}
                 orientation={orientation}
                 showContinuationArrows={showContinuationArrows}
+                boardTheme={boardTheme}
+                onChangeBoardTheme={handleChangeBoardTheme}
                 onToggleOrientation={() =>
                   setOrientation((o) => (o === 'white' ? 'black' : 'white'))
                 }
@@ -773,10 +1673,13 @@ export default function App() {
                 onGoForward={handleGoForward}
                 onGoEnd={handleGoEnd}
                 onReturnToLastDocumented={handleReturnToLastDocumented}
+                onJumpToEntry={handleJumpToEntry}
+                canDeleteFromHere={canDeleteCurrentMove}
+                onDeleteFromHere={handleDeleteCurrentMoveFromBar}
               />
             </section>
 
-            {/* Right Panel: Continuations, Verbatim Commentary, Editorial Provenance */}
+            {/* Right Panel (38%): Breadcrumbs, Mastery/Favorite, Marin Comments, Mis notas, Continuations & Provenance */}
             <div
               className={`${
                 mobilePane === 'info' ? 'flex' : 'hidden'
@@ -785,60 +1688,136 @@ export default function App() {
               <InfoPanel
                 currentFen={currentFen}
                 positionRecord={positionRecord}
+                continuationMeta={prioritizedPosition.metaByUci}
+                hasActiveChapterMoves={prioritizedPosition.hasActiveChapterMoves}
                 sources={db.sources}
                 activeNodeId={activeNodeId}
+                activeLine={activeLine}
+                lineMeta={db.lineMeta ?? {}}
+                commentFontSize={commentFontSize}
+                onChangeCommentFontSize={handleChangeCommentFontSize}
+                onUpdateLineStudyMeta={handleUpdateLineStudyMeta}
                 onPlayContinuation={handlePlayContinuation}
                 onJumpToEntry={handleJumpToEntry}
                 onUpdateLineProvenance={handleUpdateLineProvenance}
+                onPromoteVariation={handlePromoteVariation}
               />
             </div>
           </main>
         </>
       )}
 
-      {activeView === 'library' && (
-        <MarinLibraryView
+      {activeView === 'search' && (
+        <SearchView
           sources={db.sources}
           chapters={db.chapters ?? []}
-          bookMeta={db.bookMeta ?? {}}
-          onAddBook={handleAddBook}
-          onDeleteBook={handleDeleteBook}
-          onReprocessBook={handleReprocessBook}
-          onSaveChapter={handleSaveChapter}
-          onDeleteChapter={handleDeleteChapter}
-          onCommitChapterToDatabase={handleCommitChapterToDatabase}
-        />
-      )}
-
-      {activeView === 'sources' && (
-        <SourcesView
-          sources={db.sources}
           lines={db.lines}
-          onOpenImportForSource={handleOpenImportForSource}
-          onDeleteLine={handleDeleteLine}
-          onRemoveDemoLines={handleRemoveDemoLines}
-          onRestoreDemoLines={handleRestoreDemoLines}
-          onExportDatabaseJson={() => exportDatabaseAsJson(db)}
-          onImportDatabaseJson={handleImportDatabaseJson}
-          onOpenLineInStudy={(line) => {
-            setActiveSourceFilter((prev) => {
-              const next = new Set(prev);
-              next.add(line.sourceId);
-              return next;
-            });
-            handleSelectLineRoot(line);
-            setActiveView('study');
-          }}
+          lineMeta={db.lineMeta ?? {}}
+          boardTheme={boardTheme}
+          initialVolumeId={searchInitialVolumeId}
+          onClearInitialVolume={() => setSearchInitialVolumeId(null)}
+          onUpdateLineStudyMeta={handleUpdateLineStudyMeta}
+          onOpenInStudy={handleOpenSearchResult}
+          onTrainLine={handleTrainSearchResult}
+          onGoToLibrary={() => setActiveView('library')}
         />
       )}
 
-      {activeView === 'import' && (
-        <ImportView
+      {activeView === 'train' && (
+        <TrainView
           sources={db.sources}
-          initialSourceId={importTargetSourceId}
-          onImportLines={handleImportLines}
-          onCancelToStudy={() => setActiveView('study')}
+          chapters={db.chapters ?? []}
+          lines={db.lines}
+          trainingProgress={db.trainingProgress ?? {}}
+          sm2Records={sm2Records}
+          myGames={myGames}
+          repertoireIndex={fullRepertoireIndex}
+          lineMeta={db.lineMeta ?? {}}
+          boardTheme={boardTheme}
+          launchTarget={trainLaunchTarget}
+          onClearLaunchTarget={() => setTrainLaunchTarget(null)}
+          onUpdateLineStudyMeta={handleUpdateLineStudyMeta}
+          onRecordProgress={handleRecordTrainingProgress}
+          onSaveSm2Record={handleSaveSm2Record}
+          onGoToLibrary={() => setActiveView('library')}
         />
+      )}
+
+      {activeView === 'practice' && (
+        <PracticeAiView
+          studyCurrentFen={currentFen}
+          boardTheme={boardTheme}
+        />
+      )}
+
+      {activeView === 'my-games' && (
+        <MyGamesView
+          games={myGames}
+          repertoireIndex={fullRepertoireIndex}
+          boardTheme={boardTheme}
+          username={db.preferences?.myGamesUsername ?? ''}
+          onChangeUsername={handleChangeMyGamesUsername}
+          onImportGames={handleImportMyGames}
+          onUpdateGameColor={handleUpdateMyGameColor}
+          onDeleteGame={handleDeleteMyGame}
+          onOpenRepertoirePosition={handleOpenSearchResult}
+        />
+      )}
+
+      {isLibraryHubView && (
+        <LibraryHubView
+          activeTab={activeView === 'sources' || activeView === 'import' ? activeView : 'library'}
+          onChangeTab={setActiveView}
+        >
+          {activeView === 'library' && (
+            <MarinLibraryView
+              sources={db.sources}
+              chapters={db.chapters ?? []}
+              bookMeta={db.bookMeta ?? {}}
+              storageBackend={storageBackend}
+              onAddBook={handleAddBook}
+              onDeleteBook={handleDeleteBook}
+              onReprocessBook={handleReprocessBook}
+              onSaveChapter={handleSaveChapter}
+              onUpdateChapterMeta={handleUpdateChapterMeta}
+              onDeleteChapter={handleDeleteChapter}
+              onCommitChapterToDatabase={handleCommitChapterToDatabase}
+              onExportBackup={handleExportLibraryBackup}
+              onImportBackup={handleImportLibraryBackup}
+            />
+          )}
+
+          {activeView === 'sources' && (
+            <SourcesView
+              sources={db.sources}
+              lines={db.lines}
+              onOpenImportForSource={handleOpenImportForSource}
+              onDeleteLine={handleDeleteLine}
+              onRemoveDemoLines={handleRemoveDemoLines}
+              onRestoreDemoLines={handleRestoreDemoLines}
+              onExportDatabaseJson={() => exportDatabaseAsJson(db, myGames, sm2Records)}
+              onImportDatabaseJson={handleImportDatabaseJson}
+              onOpenLineInStudy={(line) => {
+                setActiveSourceFilter((prev) => {
+                  const next = new Set(prev);
+                  next.add(line.sourceId);
+                  return next;
+                });
+                handleSelectLineRoot(line);
+                setActiveView('study');
+              }}
+            />
+          )}
+
+          {activeView === 'import' && (
+            <ImportView
+              sources={db.sources}
+              initialSourceId={importTargetSourceId}
+              onImportLines={handleImportLines}
+              onCancelToStudy={() => setActiveView('study')}
+            />
+          )}
+        </LibraryHubView>
       )}
 
       {/* Subtle Transient Toast */}
@@ -849,6 +1828,56 @@ export default function App() {
           className="fixed bottom-5 left-1/2 z-50 -translate-x-1/2 rounded-md border border-white/[0.14] bg-[#1B1F28] px-4 py-2 text-[12.5px] font-medium text-[#ECEEF2] shadow-xl"
         >
           {toastMessage}
+        </div>
+      )}
+      {pendingDeleteTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-move-dialog-title"
+          onClick={() => setPendingDeleteTarget(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-xl border border-white/[0.12] bg-[#161920] p-5 shadow-2xl shadow-black/60"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2
+              id="delete-move-dialog-title"
+              className="font-serif text-[18px] font-semibold text-[#F4EBD7]"
+            >
+              Eliminar desde aquí
+            </h2>
+            <p className="mt-2 text-[13.5px] leading-relaxed text-[#C8D0DF]">
+              {pendingDeleteTarget.descendantsCount === 1
+                ? `¿Eliminar la jugada ${pendingDeleteTarget.moveLabel} y la jugada siguiente?`
+                : `¿Eliminar la jugada ${pendingDeleteTarget.moveLabel} y las ${pendingDeleteTarget.descendantsCount} siguientes?`}
+            </p>
+            <p className="mt-1.5 text-[12px] text-[#8F98AB]">
+              Se borrarán también las subvariantes anidadas que cuelguen de ella (total: {pendingDeleteTarget.totalCount} jugadas). Las jugadas anteriores y las variantes hermanas no se tocarán.
+            </p>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteTarget(null)}
+                className="rounded-md border border-white/[0.1] bg-[#1E222C] px-3.5 py-1.5 text-[12.5px] font-medium text-[#C8D0DF] transition-colors hover:bg-[#262B38] hover:text-[#ECEEF2]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                autoFocus
+                onClick={() => {
+                  const target = pendingDeleteTarget;
+                  setPendingDeleteTarget(null);
+                  executeDeleteFromHere(target.node, target.line);
+                }}
+                className="rounded-md border border-[#E06C65]/60 bg-[#C94F48] px-3.5 py-1.5 text-[12.5px] font-semibold text-white transition-colors hover:bg-[#D65D56]"
+              >
+                Eliminar desde aquí
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

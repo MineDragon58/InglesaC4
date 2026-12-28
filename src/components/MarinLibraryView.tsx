@@ -4,19 +4,26 @@ import {
   ArrowLeft,
   ArrowRight,
   BookOpen,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Download,
+  Eye,
   FileCode2,
   FileText,
   Image as ImageIcon,
   Layers,
   ListOrdered,
+  Loader2,
+  Pencil,
   Plus,
   RefreshCw,
+  Sparkles,
   Trash2,
   Upload,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -41,23 +48,42 @@ import {
   getDocumentFormatLabel,
   inspectDocumentFile,
   renderPdfPageToCanvas,
+  transcribePdfPagesWithVision,
   type DocumentInspectionResult,
+  type VisionBatchLogEntry,
 } from '../lib/documentPipeline';
 import { parsePgnText } from '../lib/pgnParser';
+import { checkPgnSyntax, normalizePgnOcrDraft } from '../lib/pgnSanitizer';
+import { mergeLinesByChapter } from '../lib/chapterTreeMerger';
 
 interface MarinLibraryViewProps {
   sources: BookSource[];
   chapters: ChapterRecord[];
   bookMeta: Record<string, BookProcessingMeta>;
+  storageBackend?: 'indexeddb' | 'localstorage' | 'memory';
   onAddBook: (book: BookSource) => void;
   onDeleteBook: (bookId: string) => void;
   onReprocessBook: (bookId: string) => void;
   onSaveChapter: (chapter: ChapterRecord, metaUpdate?: BookProcessingMeta) => void;
+  onUpdateChapterMeta: (
+    chapterId: string,
+    patch: {
+      bookId: string;
+      number: string;
+      title: string;
+      startPage: number;
+      endPage: number;
+      printedStartPage: string | null;
+      printedEndPage: string | null;
+    }
+  ) => void;
   onDeleteChapter: (chapterId: string) => void;
   onCommitChapterToDatabase: (
     chapter: ChapterRecord,
     lines: ImportedLine[]
   ) => void;
+  onExportBackup: () => void;
+  onImportBackup: (file: File) => Promise<{ ok: boolean; message: string }>;
 }
 
 type ChapterStage = 'extraction' | 'pgn';
@@ -195,12 +221,16 @@ export function MarinLibraryView({
   sources,
   chapters,
   bookMeta,
+  storageBackend = 'indexeddb',
   onAddBook,
   onDeleteBook,
   onReprocessBook,
   onSaveChapter,
+  onUpdateChapterMeta,
   onDeleteChapter,
   onCommitChapterToDatabase,
+  onExportBackup,
+  onImportBackup,
 }: MarinLibraryViewProps) {
   const libraryBooks = useMemo(() => sources.filter((s) => !s.isDemo), [sources]);
 
@@ -222,6 +252,15 @@ export function MarinLibraryView({
   const [lastInspection, setLastInspection] = useState<DocumentInspectionResult | null>(null);
   const [isInspecting, setIsInspecting] = useState(false);
   const [inspectError, setInspectError] = useState<string | null>(null);
+  const [pdfExtractionMode, setPdfExtractionMode] = useState<'auto' | 'vision' | 'ocr'>('auto');
+  const [isTranscribingVision, setIsTranscribingVision] = useState(false);
+  const [visionProgress, setVisionProgress] = useState<{
+    completed: number;
+    total: number;
+    currentPage: number;
+  } | null>(null);
+  const [visionError, setVisionError] = useState<string | null>(null);
+  const [visionBatchLogs, setVisionBatchLogs] = useState<VisionBatchLogEntry[]>([]);
 
   // Chapter metadata fields when starting an import
   const [draftChapterNumber, setDraftChapterNumber] = useState('Cap. 1');
@@ -240,15 +279,173 @@ export function MarinLibraryView({
   const [isRenderingPdf, setIsRenderingPdf] = useState(false);
   const [printedPageInput, setPrintedPageInput] = useState('');
   const [pgnDraft, setPgnDraft] = useState('');
+  const [pgnCleanNotice, setPgnCleanNotice] = useState<{
+    changed: boolean;
+    message: string;
+  } | null>(null);
   const [manualNotes, setManualNotes] = useState('');
+
+  const pgnSyntax = useMemo(() => checkPgnSyntax(pgnDraft), [pgnDraft]);
+
+  // Backup & chapter organization state
+  const [backupNotice, setBackupNotice] = useState<{ ok: boolean; message: string } | null>(null);
+  const [isImportingBackup, setIsImportingBackup] = useState(false);
+  const [editingChapterId, setEditingChapterId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState<{
+    bookId: string;
+    number: string;
+    title: string;
+    startPage: string;
+    endPage: string;
+    printedStartPage: string;
+    printedEndPage: string;
+  } | null>(null);
+  const [confirmDeleteChapterId, setConfirmDeleteChapterId] = useState<string | null>(null);
+  const [confirmDeleteDraft, setConfirmDeleteDraft] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const bookChapters = useMemo(
     () => chapters.filter((c) => c.bookId === selectedBookId),
     [chapters, selectedBookId]
   );
+
+  // Fixed 3-volume Marin groups + optional custom books section
+  const volumeGroups = useMemo(() => {
+    const fixedIds = ['marin-vol-1', 'marin-vol-2', 'marin-vol-3'];
+    const defaultLabels: Record<string, { label: string; title: string; accent: string }> = {
+      'marin-vol-1': { label: 'Volumen 1', title: 'The English Opening — Vol. 1', accent: '#C9A462' },
+      'marin-vol-2': { label: 'Volumen 2', title: 'The English Opening — Vol. 2', accent: '#7DA2D6' },
+      'marin-vol-3': { label: 'Volumen 3', title: 'The English Opening — Vol. 3', accent: '#8FB996' },
+    };
+
+    const groups = fixedIds.map((id) => {
+      const src = sources.find((s) => s.id === id);
+      const list = chapters
+        .filter((c) => c.bookId === id)
+        .sort((a, b) => a.startPage - b.startPage || b.updatedAt.localeCompare(a.updatedAt));
+      return {
+        id,
+        label: defaultLabels[id].label,
+        title: src?.title ?? defaultLabels[id].title,
+        accentColor: src?.accentColor ?? defaultLabels[id].accent,
+        chapters: list,
+      };
+    });
+
+    const extraBooks = libraryBooks.filter((b) => !fixedIds.includes(b.id));
+    for (const book of extraBooks) {
+      const list = chapters
+        .filter((c) => c.bookId === book.id)
+        .sort((a, b) => a.startPage - b.startPage || b.updatedAt.localeCompare(a.updatedAt));
+      groups.push({
+        id: book.id,
+        label: book.shortLabel || book.volume || book.title,
+        title: book.title,
+        accentColor: book.accentColor,
+        chapters: list,
+      });
+    }
+
+    return groups;
+  }, [sources, chapters, libraryBooks]);
+
+  const handleStartEditChapter = (ch: ChapterRecord) => {
+    setConfirmDeleteChapterId(null);
+    setEditingChapterId(ch.id);
+    setEditDraft({
+      bookId: ch.bookId,
+      number: ch.number,
+      title: ch.title,
+      startPage: String(ch.startPage),
+      endPage: String(ch.endPage),
+      printedStartPage: ch.printedStartPage ?? '',
+      printedEndPage: ch.printedEndPage ?? '',
+    });
+  };
+
+  const handleSaveChapterEdit = () => {
+    if (!editingChapterId || !editDraft) return;
+    const parsedStart = Number.parseInt(editDraft.startPage, 10);
+    const parsedEnd = Number.parseInt(editDraft.endPage, 10);
+    const safeStart = Number.isFinite(parsedStart) && parsedStart >= 1 ? parsedStart : 1;
+    const safeEnd = Number.isFinite(parsedEnd) && parsedEnd >= safeStart ? parsedEnd : safeStart;
+    const pStart = editDraft.printedStartPage.trim() || null;
+    const pEnd = editDraft.printedEndPage.trim() || pStart;
+
+    onUpdateChapterMeta(editingChapterId, {
+      bookId: editDraft.bookId,
+      number: editDraft.number.trim() || 'Cap.',
+      title: editDraft.title.trim() || 'Capítulo sin título',
+      startPage: safeStart,
+      endPage: safeEnd,
+      printedStartPage: pStart,
+      printedEndPage: pEnd,
+    });
+
+    if (activeChapter?.id === editingChapterId) {
+      setActiveChapter((prev) =>
+        prev
+          ? {
+              ...prev,
+              bookId: editDraft.bookId,
+              number: editDraft.number.trim() || prev.number,
+              title: editDraft.title.trim() || prev.title,
+              startPage: safeStart,
+              endPage: safeEnd,
+              printedStartPage: pStart,
+              printedEndPage: pEnd,
+            }
+          : prev
+      );
+      setSelectedBookId(editDraft.bookId);
+    }
+
+    setBackupNotice({
+      ok: true,
+      message: `Capítulo «${editDraft.number.trim() || 'Cap.'} — ${editDraft.title.trim()}» actualizado y guardado.`,
+    });
+    setEditingChapterId(null);
+    setEditDraft(null);
+  };
+
+  const handleConfirmDeleteChapter = (ch: ChapterRecord) => {
+    onDeleteChapter(ch.id);
+    if (activeChapter?.id === ch.id) {
+      setActiveChapter(null);
+    }
+    if (editingChapterId === ch.id) {
+      setEditingChapterId(null);
+      setEditDraft(null);
+    }
+    setConfirmDeleteChapterId(null);
+    setConfirmDeleteDraft(false);
+    setBackupNotice({
+      ok: true,
+      message: `Capítulo «${ch.number} — ${ch.title}» eliminado de la biblioteca.`,
+    });
+  };
+
+  const handleTriggerBackupExport = () => {
+    onExportBackup();
+    setBackupNotice({
+      ok: true,
+      message: `Copia de seguridad descargada (${chapters.length} capítulo(s) guardados).`,
+    });
+  };
+
+  const handleBackupFileChange = async (file: File) => {
+    setIsImportingBackup(true);
+    setBackupNotice(null);
+    try {
+      const result = await onImportBackup(file);
+      setBackupNotice(result);
+    } finally {
+      setIsImportingBackup(false);
+    }
+  };
 
   const currentReviewPage = activeChapter?.pages[reviewPageIdx] ?? null;
 
@@ -379,6 +576,8 @@ export function MarinLibraryView({
     if (!selectedBook) return;
     setIsInspecting(true);
     setInspectError(null);
+    setVisionError(null);
+    setVisionProgress(null);
     setActiveChapter(null);
     try {
       const inspection = await inspectDocumentFile(file, { maxPreviewPages: 24 });
@@ -448,8 +647,215 @@ export function MarinLibraryView({
     return chapter;
   };
 
+  const shouldRecommendVision = Boolean(
+    lastInspection &&
+      lastInspection.format !== 'epub' &&
+      (lastInspection.hasGlyphOrFigurineIssues ||
+        lastInspection.hasFigurineFonts ||
+        lastInspection.pagesWithGlyphIssues > 0 ||
+        lastInspection.ocrRequired)
+  );
+
+  const willUseVision = Boolean(
+    lastInspection &&
+      lastInspection.format !== 'epub' &&
+      activePdfBuffer &&
+      (pdfExtractionMode === 'vision' || (pdfExtractionMode === 'auto' && shouldRecommendVision))
+  );
+
+  const validateVisionChapter = (
+    chapter: ChapterRecord,
+    book: BookSource,
+    pgnText: string,
+    failedOrManualCount: number
+  ) => {
+    const pageRange =
+      formatPrintedRange(chapter.printedStartPage, chapter.printedEndPage) ??
+      formatPdfRange(chapter.startPage, chapter.endPage);
+    const tParseStart = performance.now();
+    const parsed = parsePgnText(pgnText, {
+      sourceId: book.id,
+      defaultChapter: `${chapter.number} — ${chapter.title}`,
+      defaultPage: pageRange,
+    });
+    console.info(
+      `[Vision] Limpieza + parser local: ${Math.round(performance.now() - tParseStart)} ms`
+    );
+    const report = parsed.integrityReport;
+    const hasBlockers =
+      report.needsReview ||
+      failedOrManualCount > 0 ||
+      report.totalMoves === 0;
+    return {
+      parsed,
+      report: {
+        ...report,
+        needsReview: hasBlockers,
+        status: hasBlockers ? ('pending_review' as const) : ('verified' as const),
+      },
+      status: hasBlockers ? ('pending_review' as const) : ('verified' as const),
+      extractedMovesCount: report.totalMoves,
+    };
+  };
+
+  const handleTranscribeWithVision = async (
+    startOverride?: number,
+    endOverride?: number,
+    chapterOverride?: ChapterRecord
+  ) => {
+    if (!selectedBook || !activePdfBuffer) {
+      setVisionError('Carga el archivo PDF original para poder leer las páginas con Visión.');
+      return;
+    }
+    const maxPage = chapterOverride
+      ? chapterOverride.endPage
+      : (lastInspection?.pages.length ?? endOverride ?? draftEndPage);
+    const rawStart = startOverride ?? chapterOverride?.startPage ?? draftStartPage;
+    const rawEnd = endOverride ?? chapterOverride?.endPage ?? draftEndPage;
+    const start = Math.max(1, rawStart);
+    const end = Math.max(start, Math.min(rawEnd, maxPage));
+    const pageNumbers: number[] = [];
+    for (let p = start; p <= end; p++) {
+      pageNumbers.push(p);
+    }
+    if (pageNumbers.length === 0) {
+      setVisionError('El rango de páginas seleccionado no es válido.');
+      return;
+    }
+
+    const chapterNum = chapterOverride?.number ?? (draftChapterNumber.trim() || 'Cap. 1');
+    const chapterTitle =
+      chapterOverride?.title ??
+      (draftChapterTitle.trim() || lastInspection?.fileName || 'Importación con Visión');
+    const sourceFileName =
+      chapterOverride?.sourceFileName ?? lastInspection?.fileName ?? 'documento.pdf';
+    const slice = chapterOverride
+      ? chapterOverride.pages
+      : (lastInspection?.pages.filter(
+          (p) => (p.pdfPageNumber ?? p.pageNumber) >= start && (p.pdfPageNumber ?? p.pageNumber) <= end
+        ) ?? []);
+
+    setIsTranscribingVision(true);
+    setVisionError(null);
+    setInspectError(null);
+    setVisionBatchLogs([]);
+    setVisionProgress({ completed: 0, total: pageNumbers.length, currentPage: pageNumbers[0] });
+
+    try {
+      const result = await transcribePdfPagesWithVision(activePdfBuffer, pageNumbers, {
+        scale: 1.4,
+        quality: 0.75,
+        mimeType: 'image/jpeg',
+        bookTitle: selectedBook.title,
+        bookVolume: selectedBook.volume,
+        bookAuthor: selectedBook.author,
+        chapterNumber: chapterNum,
+        chapterTitle,
+        sourceFileName,
+        onProgress: (completed, total, currentPage) => {
+          setVisionProgress({ completed, total, currentPage });
+        },
+        onBatchLog: (entry) => {
+          setVisionBatchLogs((prev) => [...prev, entry]);
+        },
+      });
+
+      if (result.succeededCount === 0 && result.failedPages.length > 0) {
+        const firstErr = result.failedPages[0]?.error || 'Error desconocido al transcribir.';
+        setVisionError(
+          `No se pudo transcribir ninguna página con Visión (${result.failedPages.length} error(es)). Detalle: ${firstErr}`
+        );
+        return;
+      }
+
+      if (result.failedPages.length > 0) {
+        const failedNums = result.failedPages.map((p) => p.pageNumber).join(', ');
+        const firstErr = result.failedPages[0]?.error || 'Error inesperado.';
+        setVisionError(
+          `Transcripción parcial guardada (${result.succeededCount} pág. completadas). Pendientes de reintentar: pág. ${failedNums}. Detalle: ${firstErr}`
+        );
+      }
+
+      const stats = computeExtractionStats(slice);
+      const { printedStartPage, printedEndPage } = getPrintedBounds(slice);
+      const now = new Date().toISOString();
+
+      const chapter: ChapterRecord = {
+        id: chapterOverride?.id ?? createSimpleId('ch'),
+        bookId: selectedBook.id,
+        number: chapterNum,
+        title: chapterTitle,
+        startPage: start,
+        endPage: end,
+        printedStartPage,
+        printedEndPage,
+        sourceFormat: lastInspection?.format ?? chapterOverride?.sourceFormat ?? 'pdf_scanned',
+        sourceFileName,
+        extractionMethod: 'vision',
+        status: 'pending_review',
+        extractionReviewed: true,
+        extractionStats: stats,
+        extractedMovesCount: 0,
+        detectedDiagrams: stats.diagrams,
+        unparsedItemsCount: result.failedPages.length,
+        ocrPendingPagesCount: 0,
+        pages: slice,
+        convertedPgn: result.combinedPgn,
+        manualNotes: chapterOverride?.manualNotes ?? '',
+        importedLineIds: chapterOverride?.importedLineIds ?? [],
+        updatedAt: now,
+      };
+
+      const validation = validateVisionChapter(
+        chapter,
+        selectedBook,
+        result.combinedPgn,
+        result.failedPages.length
+      );
+      chapter.validationReport = validation.report;
+      chapter.status = validation.status;
+      chapter.extractedMovesCount = validation.extractedMovesCount;
+
+      setActiveChapter(chapter);
+      setPgnDraft(result.combinedPgn);
+      setManualNotes(chapter.manualNotes ?? '');
+      setReviewPageIdx(0);
+      setSegmentFilter('all');
+      setShowFontInventory(false);
+      setStage('pgn');
+
+      onSaveChapter(
+        chapter,
+        lastInspection
+          ? {
+              status: chapter.status === 'verified' ? 'verified' : 'pending_review',
+              documentFileName: lastInspection.fileName,
+              documentFormat: lastInspection.format,
+              totalPages: lastInspection.totalPages,
+              textPagesCount: lastInspection.textPagesCount,
+              scannedPagesCount: lastInspection.scannedPagesCount,
+              lastProcessedAt: now,
+            }
+          : undefined
+      );
+    } catch (err) {
+      setVisionError(
+        err instanceof Error
+          ? err.message
+          : 'Error inesperado al ejecutar la extracción por Visión.'
+      );
+    } finally {
+      setIsTranscribingVision(false);
+      setVisionProgress(null);
+    }
+  };
+
   const handleExtractChapterFromInspection = () => {
     if (!selectedBook || !lastInspection) return;
+    if (willUseVision) {
+      void handleTranscribeWithVision();
+      return;
+    }
     const start = Math.max(1, draftStartPage);
     const end = Math.max(start, Math.min(draftEndPage, lastInspection.pages.length));
     const slice = lastInspection.pages.filter(
@@ -524,13 +930,16 @@ export function MarinLibraryView({
   };
 
   const handleOpenSavedChapter = (ch: ChapterRecord) => {
+    setSelectedBookId(ch.bookId);
     setActiveChapter(ch);
     setPgnDraft(ch.convertedPgn);
+    setPgnCleanNotice(null);
     setManualNotes(ch.manualNotes ?? '');
     setReviewPageIdx(0);
     setSegmentFilter('all');
     setShowFontInventory(false);
-    setStage('extraction');
+    setConfirmDeleteDraft(false);
+    setStage(ch.extractionMethod === 'vision' ? 'pgn' : 'extraction');
   };
 
   const persistUpdatedPages = (nextPages: ExtractedPage[], regeneratePgn = false) => {
@@ -640,6 +1049,7 @@ export function MarinLibraryView({
 
   const activePgnConversion = useMemo(() => {
     if (!activeChapter || !selectedBook) return null;
+    if (activeChapter.extractionMethod === 'vision') return null;
     return convertChapterToPgn(
       {
         number: activeChapter.number,
@@ -751,23 +1161,48 @@ export function MarinLibraryView({
     onSaveChapter(updated);
   };
 
+  const handleAutoCleanPgnDraft = () => {
+    const res = normalizePgnOcrDraft(pgnDraft);
+    if (res.stats.totalChanges > 0) {
+      setPgnDraft(res.pgn);
+    }
+    setPgnCleanNotice({
+      changed: res.stats.totalChanges > 0,
+      message: res.summary,
+    });
+  };
+
   const handleRevalidateActiveChapter = () => {
     if (!activeChapter || !selectedBook) return;
+    const normalized = normalizePgnOcrDraft(pgnDraft);
+    const cleanedPgn = normalized.pgn;
+    if (normalized.stats.totalChanges > 0) {
+      setPgnDraft(cleanedPgn);
+      setPgnCleanNotice({
+        changed: true,
+        message: normalized.summary,
+      });
+    }
     const stats = computeExtractionStats(activeChapter.pages);
-    const stillHasManualMarker = pgnDraft.includes('[REVISIÓN MANUAL');
+    const stillHasManualMarker = cleanedPgn.includes('[REVISIÓN MANUAL');
+    const isVision = activeChapter.extractionMethod === 'vision';
+    const manualCount = stillHasManualMarker
+      ? (cleanedPgn.match(/\[REVISIÓN MANUAL/g) ?? []).length
+      : 0;
     const updated: ChapterRecord = {
       ...activeChapter,
-      convertedPgn: pgnDraft,
+      convertedPgn: cleanedPgn,
       manualNotes,
       extractionStats: stats,
-      unparsedItemsCount: Math.max(
-        stats.ambiguousFragments,
-        stillHasManualMarker ? (pgnDraft.match(/\[REVISIÓN MANUAL/g) ?? []).length : 0
-      ),
-      ocrPendingPagesCount: stats.ocrPendingPages,
+      unparsedItemsCount: isVision
+        ? manualCount
+        : Math.max(stats.ambiguousFragments, manualCount),
+      ocrPendingPagesCount: isVision ? 0 : stats.ocrPendingPages,
       updatedAt: new Date().toISOString(),
     };
-    const validation = validateChapterRecord(updated, selectedBook);
+    const validation = isVision
+      ? validateVisionChapter(updated, selectedBook, cleanedPgn, updated.unparsedItemsCount)
+      : validateChapterRecord(updated, selectedBook);
     updated.validationReport = validation.report;
     updated.status = validation.status;
     updated.extractedMovesCount = validation.extractedMovesCount;
@@ -778,21 +1213,33 @@ export function MarinLibraryView({
 
   const handleCommitToDatabase = () => {
     if (!activeChapter || !selectedBook) return;
+    const normalized = normalizePgnOcrDraft(pgnDraft);
+    const cleanedPgn = normalized.pgn;
+    if (normalized.stats.totalChanges > 0) {
+      setPgnDraft(cleanedPgn);
+      setPgnCleanNotice({
+        changed: true,
+        message: normalized.summary,
+      });
+    }
     const stats = computeExtractionStats(activeChapter.pages);
     const { printedStartPage, printedEndPage } = getPrintedBounds(activeChapter.pages);
-    const stillHasManualMarker = pgnDraft.includes('[REVISIÓN MANUAL');
+    const stillHasManualMarker = cleanedPgn.includes('[REVISIÓN MANUAL');
+    const isVision = activeChapter.extractionMethod === 'vision';
+    const manualCount = stillHasManualMarker
+      ? (cleanedPgn.match(/\[REVISIÓN MANUAL/g) ?? []).length
+      : 0;
     const updated: ChapterRecord = {
       ...activeChapter,
-      convertedPgn: pgnDraft,
+      convertedPgn: cleanedPgn,
       manualNotes,
       printedStartPage,
       printedEndPage,
       extractionStats: stats,
-      unparsedItemsCount: Math.max(
-        stats.ambiguousFragments,
-        stillHasManualMarker ? (pgnDraft.match(/\[REVISIÓN MANUAL/g) ?? []).length : 0
-      ),
-      ocrPendingPagesCount: stats.ocrPendingPages,
+      unparsedItemsCount: isVision
+        ? manualCount
+        : Math.max(stats.ambiguousFragments, manualCount),
+      ocrPendingPagesCount: isVision ? 0 : stats.ocrPendingPages,
       updatedAt: new Date().toISOString(),
     };
 
@@ -800,24 +1247,32 @@ export function MarinLibraryView({
       formatPrintedRange(printedStartPage, printedEndPage) ??
       formatPdfRange(updated.startPage, updated.endPage);
 
-    const parsed = parsePgnText(pgnDraft, {
+    const chapterLabel = `${updated.number} — ${updated.title}`;
+    const parsed = parsePgnText(cleanedPgn, {
       sourceId: selectedBook.id,
-      defaultChapter: `${updated.number} — ${updated.title}`,
+      defaultChapter: chapterLabel,
       defaultPage: pageRange,
     });
+    const unifiedLines = mergeLinesByChapter(parsed.lines, {
+      forceSingleChapterLabel: chapterLabel,
+    });
 
-    const validation = validateChapterRecord(updated, selectedBook);
+    const validation = isVision
+      ? validateVisionChapter(updated, selectedBook, cleanedPgn, updated.unparsedItemsCount)
+      : validateChapterRecord(updated, selectedBook);
     updated.validationReport = validation.report;
     updated.status = validation.status;
     updated.extractedMovesCount = validation.extractedMovesCount;
-    updated.importedLineIds = parsed.lines.map((l) => l.id);
+    updated.importedLineIds = unifiedLines.map((l) => l.id);
 
     setActiveChapter(updated);
-    onCommitChapterToDatabase(updated, parsed.lines);
+    onCommitChapterToDatabase(updated, unifiedLines);
   };
 
   const hasExtractionBlockers =
-    (activeStats?.ambiguousFragments ?? 0) > 0 || (activeStats?.ocrPendingPages ?? 0) > 0;
+    activeChapter?.extractionMethod === 'vision'
+      ? false
+      : (activeStats?.ambiguousFragments ?? 0) > 0 || (activeStats?.ocrPendingPages ?? 0) > 0;
 
   return (
     <div className="study-scroll min-h-0 flex-1 overflow-y-auto px-5 py-8 lg:px-10">
@@ -832,15 +1287,77 @@ export function MarinLibraryView({
               Extracción documental verificable por fases: primero separa encabezados, texto explicativo, secuencias de jugadas, variantes, diagramas, pies y fragmentos ambiguos conservando la numeración física del PDF y la impresa del libro. Solo después permite generar un borrador PGN sin mezclar prosa ni inventar jugadas.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setShowAddBookForm((v) => !v)}
-            className="inline-flex items-center gap-2 whitespace-nowrap rounded-md border border-white/[0.12] bg-[#161920] px-3.5 py-2 text-[12.5px] font-medium text-[#ECEEF2] transition-colors hover:border-[#C9A462]/50 hover:bg-[#20242E]"
-          >
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            Añadir libro
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={backupFileInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void handleBackupFileChange(f);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              onClick={handleTriggerBackupExport}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.12] bg-[#161920] px-3 py-2 text-[12px] font-medium text-[#ECEEF2] transition-colors hover:border-[#C9A462]/50 hover:bg-[#20242E]"
+            >
+              <Download className="h-3.5 w-3.5 text-[#C9A462]" aria-hidden="true" />
+              Exportar copia de seguridad
+            </button>
+            <button
+              type="button"
+              disabled={isImportingBackup}
+              onClick={() => backupFileInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.12] bg-[#161920] px-3 py-2 text-[12px] font-medium text-[#ECEEF2] transition-colors hover:border-[#C9A462]/50 hover:bg-[#20242E] disabled:opacity-50"
+            >
+              {isImportingBackup ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Upload className="h-3.5 w-3.5 text-[#7DA2D6]" aria-hidden="true" />
+              )}
+              Importar copia de seguridad
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowAddBookForm((v) => !v)}
+              className="inline-flex items-center gap-2 whitespace-nowrap rounded-md border border-white/[0.12] bg-[#161920] px-3.5 py-2 text-[12.5px] font-medium text-[#ECEEF2] transition-colors hover:border-[#C9A462]/50 hover:bg-[#20242E]"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              Añadir libro
+            </button>
+          </div>
         </div>
+
+        {backupNotice && (
+          <div
+            className={`flex items-center justify-between gap-3 rounded-md border px-4 py-2.5 text-[12.5px] ${
+              backupNotice.ok
+                ? 'border-[#5FB88A]/35 bg-[#5FB88A]/[0.08] text-[#9ED8B9]'
+                : 'border-[#D98C5F]/40 bg-[#D98C5F]/[0.08] text-[#E8B28F]'
+            }`}
+            role="status"
+          >
+            <div className="flex items-center gap-2">
+              {backupNotice.ok ? (
+                <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+              ) : (
+                <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+              )}
+              <span>{backupNotice.message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setBackupNotice(null)}
+              aria-label="Cerrar aviso"
+              className="rounded p-1 opacity-80 hover:opacity-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Add Book Inline Form */}
         {showAddBookForm && (
@@ -1176,14 +1693,106 @@ export function MarinLibraryView({
                           className="w-full rounded border border-white/[0.12] bg-[#0F1115] px-2 py-1 font-mono text-[12px] tabular-nums text-[#ECEEF2] focus:border-[#C9A462]/60 focus:outline-none"
                         />
                       </div>
-                      <div className="flex items-end justify-end sm:col-span-2">
+                      {lastInspection.format !== 'epub' && (
+                        <div className="col-span-2 sm:col-span-4">
+                          <label
+                            htmlFor="pdf-extraction-mode"
+                            className="mb-1 block text-[11px] text-[#7C8699]"
+                          >
+                            Modo de lectura del PDF
+                          </label>
+                          <select
+                            id="pdf-extraction-mode"
+                            value={pdfExtractionMode}
+                            disabled={isTranscribingVision}
+                            onChange={(e) =>
+                              setPdfExtractionMode(e.target.value as 'auto' | 'vision' | 'ocr')
+                            }
+                            className="w-full rounded border border-white/[0.12] bg-[#0F1115] px-2.5 py-1.5 text-[12px] text-[#ECEEF2] focus:border-[#C9A462]/60 focus:outline-none disabled:opacity-50"
+                          >
+                            <option value="auto">
+                              Automático (usar Visión si hay figurillas/glifos rotos o escaneo)
+                            </option>
+                            <option value="vision">
+                              Leer con Visión (ignorar OCR)
+                            </option>
+                            <option value="ocr">
+                              Solo texto oculto del PDF (OCR)
+                            </option>
+                          </select>
+                          {shouldRecommendVision && pdfExtractionMode === 'auto' && (
+                            <p className="mt-1 text-[11px] text-[#D8B779]">
+                              Se detectaron figurillas, glifos sin decodificar o páginas escaneadas: se usará Gemini Vision en lotes de 4 páginas (sin enviar texto OCR).
+                            </p>
+                          )}
+                        </div>
+                      )}
+                      {visionProgress && (
+                        <div className="col-span-2 flex items-center gap-2 rounded border border-[#C9A462]/30 bg-[#C9A462]/[0.08] px-3 py-2 text-[12px] text-[#E8D2A7] sm:col-span-4">
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                          <span>
+                            Transcribiendo con Visión (pág. {visionProgress.currentPage}) ·{' '}
+                            <span className="font-mono tabular-nums">
+                              {visionProgress.completed}/{visionProgress.total}
+                            </span>{' '}
+                            completada(s)...
+                          </span>
+                        </div>
+                      )}
+                      {visionBatchLogs.length > 0 && (
+                        <div className="col-span-2 space-y-1 rounded border border-white/[0.08] bg-[#0F1115] px-3 py-2 font-mono text-[11px] text-[#B8C0D0] sm:col-span-4">
+                          {visionBatchLogs.map((log, idx) => (
+                            <div
+                              key={`${log.batchNumber}-${idx}`}
+                              className={log.error ? 'text-[#E8B28F]' : 'text-[#A9D1B3]'}
+                            >
+                              {log.message}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {visionError && (
+                        <div
+                          className="col-span-2 flex items-start gap-2 rounded border border-[#D98C5F]/40 bg-[#D98C5F]/[0.08] px-3 py-2 text-[12px] text-[#E8B28F] sm:col-span-4"
+                          role="alert"
+                        >
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>{visionError}</span>
+                        </div>
+                      )}
+                      <div className="col-span-2 flex flex-wrap items-end justify-end gap-2 sm:col-span-4">
+                        {lastInspection.format !== 'epub' && activePdfBuffer && !willUseVision && (
+                          <button
+                            type="button"
+                            disabled={isTranscribingVision}
+                            onClick={() => void handleTranscribeWithVision()}
+                            className="inline-flex items-center gap-1.5 rounded-md border border-[#C9A462]/45 bg-[#C9A462]/12 px-3 py-1.5 text-[12px] font-medium text-[#E8D2A7] transition-colors hover:bg-[#C9A462]/20 disabled:opacity-45"
+                          >
+                            <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Leer con Visión (ignorar OCR)</span>
+                          </button>
+                        )}
                         <button
                           type="button"
+                          disabled={isTranscribingVision}
                           onClick={handleExtractChapterFromInspection}
-                          className="inline-flex items-center gap-2 rounded-md bg-[#C9A462] px-3.5 py-1.5 text-[12.5px] font-semibold text-[#111317] transition-colors hover:bg-[#D8B779]"
+                          className="inline-flex items-center gap-2 rounded-md bg-[#C9A462] px-3.5 py-1.5 text-[12.5px] font-semibold text-[#111317] transition-colors hover:bg-[#D8B779] disabled:opacity-45"
                         >
-                          <span>Extraer y revisar páginas</span>
-                          <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                          {isTranscribingVision ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          ) : willUseVision ? (
+                            <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                          ) : null}
+                          <span>
+                            {isTranscribingVision
+                              ? 'Transcribiendo...'
+                              : willUseVision
+                                ? 'Leer con Visión (ignorar OCR)'
+                                : 'Extraer y revisar páginas'}
+                          </span>
+                          {!isTranscribingVision && (
+                            <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
                         </button>
                       </div>
                     </div>
@@ -1266,9 +1875,41 @@ export function MarinLibraryView({
                   </button>
                 </div>
 
+                {confirmDeleteDraft ? (
+                  <div className="flex items-center gap-1.5 rounded border border-[#D98C5F]/40 bg-[#D98C5F]/[0.08] px-2.5 py-1 text-[11.5px] text-[#E8B28F]">
+                    <span>¿Eliminar este borrador?</span>
+                    <button
+                      type="button"
+                      onClick={() => handleConfirmDeleteChapter(activeChapter)}
+                      className="rounded bg-[#D98C5F] px-2 py-0.5 font-semibold text-[#111317] hover:bg-[#E5A780]"
+                    >
+                      Confirmar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteDraft(false)}
+                      className="rounded px-1.5 py-0.5 text-[#C8D0DF] hover:text-[#ECEEF2]"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteDraft(true)}
+                    className="inline-flex items-center gap-1 text-[12px] text-[#E5A780]/90 hover:text-[#E5A780]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    Eliminar borrador
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  onClick={() => setActiveChapter(null)}
+                  onClick={() => {
+                    setConfirmDeleteDraft(false);
+                    setActiveChapter(null);
+                  }}
                   className="text-[12px] text-[#8F98AB] hover:text-[#ECEEF2]"
                 >
                   Cerrar inspector
@@ -2039,11 +2680,52 @@ export function MarinLibraryView({
                   </div>
                 )}
 
+                {activeChapter.extractionMethod === 'vision' && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#C9A462]/30 bg-[#C9A462]/[0.06] px-4 py-2.5 text-[12px] text-[#E8D2A7]">
+                    <div className="flex items-center gap-2">
+                      <Eye className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      <span>
+                        Origen: Visión a partir de imágenes de página (escala 1.4, JPEG 0.75, texto OCR del PDF ignorado). Revisa las jugadas y comentarios antes de incorporar.
+                      </span>
+                    </div>
+                    {visionProgress && (
+                      <span className="font-mono tabular-nums">
+                        {visionProgress.completed}/{visionProgress.total}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {activeChapter.extractionMethod === 'vision' && visionBatchLogs.length > 0 && (
+                  <div className="space-y-1 rounded-md border border-white/[0.08] bg-[#0F1115] px-4 py-2.5 font-mono text-[11px] text-[#B8C0D0]">
+                    {visionBatchLogs.map((log, idx) => (
+                      <div
+                        key={`pgn-${log.batchNumber}-${idx}`}
+                        className={log.error ? 'text-[#E8B28F]' : 'text-[#A9D1B3]'}
+                      >
+                        {log.message}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {activeChapter.extractionMethod === 'vision' && visionError && (
+                  <div
+                    className="flex items-start gap-2 rounded-md border border-[#D98C5F]/40 bg-[#D98C5F]/[0.08] px-4 py-2.5 text-[12px] text-[#E8B28F]"
+                    role="alert"
+                  >
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>{visionError}</span>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <FileCode2 className="h-4 w-4 text-[#C9A462]" aria-hidden="true" />
                     <h4 className="text-[13.5px] font-semibold text-[#ECEEF2]">
-                      Borrador PGN generado únicamente con jugadas y variantes
+                      {activeChapter.extractionMethod === 'vision'
+                        ? 'Borrador PGN transcrito con Visión'
+                        : 'Borrador PGN generado únicamente con jugadas y variantes'}
                     </h4>
                   </div>
                   <div className="flex items-center gap-2">
@@ -2055,12 +2737,44 @@ export function MarinLibraryView({
                       <ArrowLeft className="h-3 w-3" aria-hidden="true" />
                       Volver a extracción
                     </button>
+                    {activeChapter.extractionMethod === 'vision' ? (
+                      activePdfBuffer && (
+                        <button
+                          type="button"
+                          disabled={isTranscribingVision}
+                          onClick={() =>
+                            void handleTranscribeWithVision(
+                              activeChapter.startPage,
+                              activeChapter.endPage,
+                              activeChapter
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 rounded border border-[#C9A462]/40 bg-[#C9A462]/10 px-2.5 py-1 text-[11.5px] font-medium text-[#E8D2A7] hover:bg-[#C9A462]/20 disabled:opacity-45"
+                        >
+                          {isTranscribingVision ? (
+                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Eye className="h-3 w-3" aria-hidden="true" />
+                          )}
+                          Releer con Visión
+                        </button>
+                      )
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleGeneratePgnDraft}
+                        className="rounded border border-white/[0.12] bg-[#1D212A] px-2.5 py-1 text-[11.5px] font-medium text-[#C8D0DF] hover:border-[#C9A462]/50"
+                      >
+                        Regenerar desde bloques
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={handleGeneratePgnDraft}
-                      className="rounded border border-white/[0.12] bg-[#1D212A] px-2.5 py-1 text-[11.5px] font-medium text-[#C8D0DF] hover:border-[#C9A462]/50"
+                      onClick={handleAutoCleanPgnDraft}
+                      className="inline-flex items-center gap-1.5 rounded border border-[#C9A462]/40 bg-[#C9A462]/10 px-2.5 py-1 text-[11.5px] font-medium text-[#E8D2A7] hover:bg-[#C9A462]/20"
                     >
-                      Regenerar desde bloques
+                      <Sparkles className="h-3 w-3" aria-hidden="true" />
+                      Auto-limpiar PGN
                     </button>
                     <button
                       type="button"
@@ -2165,6 +2879,84 @@ export function MarinLibraryView({
                     </ul>
                   </div>
                 )}
+
+                {/* Auto-clean summary notice */}
+                {pgnCleanNotice && (
+                  <div
+                    role="status"
+                    className={`flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-[12px] ${
+                      pgnCleanNotice.changed
+                        ? 'border-[#5FB88A]/35 bg-[#5FB88A]/10 text-[#9ED8B9]'
+                        : 'border-white/[0.1] bg-[#161A22] text-[#C8D0DF]'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      {pgnCleanNotice.message}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setPgnCleanNotice(null)}
+                      aria-label="Cerrar aviso"
+                      className="rounded p-0.5 text-current opacity-70 hover:opacity-100"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
+
+                {/* Real-time () and {} syntax balance indicator */}
+                <div
+                  className={`flex flex-col gap-1.5 rounded-md border px-3 py-2 text-[11.5px] ${
+                    !pgnSyntax.isBalanced
+                      ? 'border-[#E06C75]/45 bg-[#E06C75]/10 text-[#F29AA1]'
+                      : pgnSyntax.issues.length > 0
+                        ? 'border-[#E6C26B]/35 bg-[#E6C26B]/[0.08] text-[#F3D891]'
+                        : 'border-[#5FB88A]/25 bg-[#5FB88A]/[0.07] text-[#9ED8B9]'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-medium">
+                      {pgnSyntax.isBalanced && pgnSyntax.issues.length === 0 ? (
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      ) : (
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      )}
+                      {pgnSyntax.summary}
+                    </span>
+                    {pgnSyntax.issues.length > 0 && (
+                      <span className="font-mono text-[10.5px] opacity-80">
+                        {pgnSyntax.issues.length}{' '}
+                        {pgnSyntax.issues.length === 1 ? 'incidencia' : 'incidencias'}
+                      </span>
+                    )}
+                  </div>
+                  {pgnSyntax.issues.length > 0 && (
+                    <ul className="space-y-1 border-t border-white/[0.08] pt-1.5 text-[11px]">
+                      {pgnSyntax.issues.slice(0, 6).map((issue, idx) => (
+                        <li
+                          key={`${issue.kind}-${issue.line}-${idx}`}
+                          className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5"
+                        >
+                          <span className="font-semibold">{issue.message}</span>
+                          <span className="font-mono text-[10.5px] opacity-80">
+                            (línea {issue.line})
+                          </span>
+                          {issue.snippet && (
+                            <span className="truncate font-mono text-[10.5px] text-[#DFE3EC]/85">
+                              «{issue.snippet}»
+                            </span>
+                          )}
+                        </li>
+                      ))}
+                      {pgnSyntax.issues.length > 6 && (
+                        <li className="text-[10.5px] opacity-80">
+                          y {pgnSyntax.issues.length - 6} más…
+                        </li>
+                      )}
+                    </ul>
+                  )}
+                </div>
 
                 <textarea
                   value={pgnDraft}
@@ -2324,112 +3116,339 @@ export function MarinLibraryView({
           </section>
         )}
 
-        {/* Registered Chapters Table for Selected Book */}
-        <section className="space-y-3">
-          <div className="flex items-baseline justify-between gap-2">
-            <h2 className="font-serif text-[19px] font-semibold text-[#ECEEF2]">
-              Capítulos registrados · {selectedBook?.shortLabel} ({bookChapters.length})
-            </h2>
+        {/* Registered Chapters Grouped by Volume (Fixed Volumen 1 / 2 / 3) */}
+        <section className="space-y-5">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <div>
+              <h2 className="font-serif text-[20px] font-semibold text-[#ECEEF2]">
+                Capítulos guardados por volumen ({chapters.length})
+              </h2>
+              <p className="mt-0.5 text-[12px] text-[#8F98AB]">
+                {storageBackend === 'indexeddb'
+                  ? 'Almacenamiento persistente activo en IndexedDB (conserva capítulos, comentarios y metadatos al recargar o cerrar el navegador).'
+                  : 'Almacenamiento local de respaldo activo.'}
+              </p>
+            </div>
           </div>
 
-          {bookChapters.length === 0 ? (
-            <div className="rounded-lg border border-white/[0.08] bg-[#15181E] p-7 text-center">
-              <p className="font-serif text-[15.5px] text-[#B8C0CF]">
-                Todavía no hay capítulos extraídos para este volumen
-              </p>
-              <p className="mt-1 text-[12.5px] text-[#7C8699]">
-                Sube un archivo PDF/EPUB o usa «Cargar muestra de revisión» para comprobar la separación de bloques, la paginación dual y el bloqueo de PGN ante fragmentos ambiguos.
-              </p>
-            </div>
-          ) : (
-            <div className="overflow-x-auto rounded-lg border border-white/[0.08] bg-[#15181E]">
-              <table className="w-full min-w-[880px] border-collapse text-left text-[12.5px]">
-                <thead>
-                  <tr className="border-b border-white/[0.08] text-[#7C8699]">
-                    <th className="px-4 py-2.5 font-medium">Capítulo</th>
-                    <th className="px-3 py-2.5 font-medium">Formato</th>
-                    <th className="px-3 py-2.5 font-medium">Páginas PDF / Libro</th>
-                    <th className="px-3 py-2.5 text-right font-medium">Jugadas</th>
-                    <th className="px-3 py-2.5 text-right font-medium">Diagramas</th>
-                    <th className="px-3 py-2.5 text-right font-medium">Ambiguos</th>
-                    <th className="px-3 py-2.5 font-medium">Estado</th>
-                    <th className="px-4 py-2.5 text-right font-medium">Acciones</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-white/[0.06]">
-                  {bookChapters.map((ch) => {
-                    const st = CHAPTER_STATUS_LABELS[ch.status];
-                    const chStats = getEffectiveStats(ch);
-                    const printed = formatPrintedRange(ch.printedStartPage, ch.printedEndPage);
-                    return (
-                      <tr key={ch.id} className="transition-colors hover:bg-white/[0.025]">
-                        <td className="px-4 py-2.5">
-                          <button
-                            type="button"
-                            onClick={() => handleOpenSavedChapter(ch)}
-                            className="font-medium text-[#ECEEF2] hover:text-[#C9A462] hover:underline"
-                          >
-                            {ch.number} — {ch.title}
-                          </button>
-                        </td>
-                        <td className="px-3 py-2.5 text-[#9BA3B4]">
-                          {getDocumentFormatLabel(ch.sourceFormat)}
-                        </td>
-                        <td className="px-3 py-2.5 font-mono text-[12px] tabular-nums text-[#9BA3B4]">
-                          <div>{formatPdfRange(ch.startPage, ch.endPage)}</div>
-                          {printed && (
-                            <div className="text-[11px] text-[#D8B779]">{printed}</div>
-                          )}
-                        </td>
-                        <td className="px-3 py-2.5 text-right font-mono tabular-nums text-[#C8D0DF]">
-                          {ch.extractedMovesCount}
-                        </td>
-                        <td className="px-3 py-2.5 text-right font-mono tabular-nums text-[#C8D0DF]">
-                          <span className="inline-flex items-center gap-1">
-                            {ch.detectedDiagrams > 0 && (
-                              <ImageIcon className="h-3 w-3 text-[#7DA2D6]" aria-hidden="true" />
-                            )}
-                            {ch.detectedDiagrams}
+          <div className="space-y-4">
+            {volumeGroups.map((group) => {
+              const verifiedCount = group.chapters.filter((c) => c.status === 'verified').length;
+              const pendingCount = group.chapters.length - verifiedCount;
+              const totalMoves = group.chapters.reduce((sum, c) => sum + (c.extractedMovesCount || 0), 0);
+
+              return (
+                <div
+                  key={group.id}
+                  className="overflow-hidden rounded-lg border border-white/[0.08] bg-[#15181E]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] bg-[#111419] px-4 py-3">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <span
+                        className="font-serif text-[16px] font-semibold"
+                        style={{ color: group.accentColor }}
+                      >
+                        {group.label}
+                      </span>
+                      <span className="text-[#4F5666]" aria-hidden="true">·</span>
+                      <span className="text-[12.5px] text-[#B8C0CF]">{group.title}</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 text-[11.5px] text-[#8F98AB]">
+                      <span>
+                        <span className="font-mono tabular-nums text-[#ECEEF2]">
+                          {group.chapters.length}
+                        </span>{' '}
+                        capítulo(s)
+                      </span>
+                      {group.chapters.length > 0 && (
+                        <>
+                          <span className="text-[#8ED0AC]">
+                            {verifiedCount} verificado(s)
                           </span>
-                        </td>
-                        <td
-                          className={`px-3 py-2.5 text-right font-mono tabular-nums ${
-                            chStats.ambiguousFragments > 0
-                              ? 'font-semibold text-[#E5A780]'
-                              : 'text-[#7C8699]'
-                          }`}
-                        >
-                          {chStats.ambiguousFragments}
-                        </td>
-                        <td className={`whitespace-nowrap px-3 py-2.5 font-medium ${st.colorClass}`}>
-                          {st.label}
-                        </td>
-                        <td className="px-4 py-2.5 text-right">
-                          <div className="inline-flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => handleOpenSavedChapter(ch)}
-                              className="rounded px-2 py-1 text-[11.5px] text-[#C8D0DF] hover:bg-white/[0.06] hover:text-[#ECEEF2]"
-                            >
-                              Revisar
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onDeleteChapter(ch.id)}
-                              title="Eliminar capítulo"
-                              className="rounded p-1.5 text-[#8F98AB] hover:bg-[#D98C5F]/15 hover:text-[#E5A780]"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
+                          {pendingCount > 0 && (
+                            <span className="text-[#E5A780]">
+                              {pendingCount} pendiente(s)
+                            </span>
+                          )}
+                          <span>
+                            <span className="font-mono tabular-nums text-[#C8D0DF]">
+                              {totalMoves}
+                            </span>{' '}
+                            jugadas
+                          </span>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setSelectedBookId(group.id)}
+                        className="rounded border border-white/[0.12] bg-[#1D212A] px-2.5 py-1 text-[11px] font-medium text-[#C8D0DF] hover:border-[#C9A462]/50 hover:text-[#ECEEF2]"
+                      >
+                        Importar en {group.label}
+                      </button>
+                    </div>
+                  </div>
+
+                  {group.chapters.length === 0 ? (
+                    <p className="px-4 py-5 text-center text-[12.5px] text-[#7C8699]">
+                      Sin capítulos guardados en {group.label} todavía.
+                    </p>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[880px] border-collapse text-left text-[12.5px]">
+                        <thead>
+                          <tr className="border-b border-white/[0.06] text-[#7C8699]">
+                            <th className="px-4 py-2 font-medium">Capítulo</th>
+                            <th className="px-3 py-2 font-medium">Origen</th>
+                            <th className="px-3 py-2 font-medium">Páginas PDF / Libro</th>
+                            <th className="px-3 py-2 text-right font-medium">Jugadas</th>
+                            <th className="px-3 py-2 text-right font-medium">Diagramas</th>
+                            <th className="px-3 py-2 font-medium">Estado</th>
+                            <th className="px-4 py-2 text-right font-medium">Acciones</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/[0.06]">
+                          {group.chapters.map((ch) => {
+                            const st = CHAPTER_STATUS_LABELS[ch.status];
+                            const printed = formatPrintedRange(ch.printedStartPage, ch.printedEndPage);
+                            const isEditing = editingChapterId === ch.id && editDraft !== null;
+                            const isConfirmingDelete = confirmDeleteChapterId === ch.id;
+
+                            if (isEditing && editDraft) {
+                              return (
+                                <tr key={ch.id} className="bg-[#1A1E27]">
+                                  <td colSpan={7} className="px-4 py-3">
+                                    <div className="grid gap-3 sm:grid-cols-6">
+                                      <div>
+                                        <label className="mb-1 block text-[10.5px] text-[#8F98AB]">
+                                          Volumen
+                                        </label>
+                                        <select
+                                          value={editDraft.bookId}
+                                          onChange={(e) =>
+                                            setEditDraft({ ...editDraft, bookId: e.target.value })
+                                          }
+                                          className="w-full rounded border border-white/[0.14] bg-[#0F1115] px-2 py-1 text-[12px] text-[#ECEEF2] focus:border-[#C9A462]/60 focus:outline-none"
+                                        >
+                                          {libraryBooks.map((b) => (
+                                            <option key={b.id} value={b.id}>
+                                              {b.volume || b.shortLabel}
+                                            </option>
+                                          ))}
+                                        </select>
+                                      </div>
+                                      <div>
+                                        <label className="mb-1 block text-[10.5px] text-[#8F98AB]">
+                                          Nº / Parte
+                                        </label>
+                                        <input
+                                          type="text"
+                                          value={editDraft.number}
+                                          onChange={(e) =>
+                                            setEditDraft({ ...editDraft, number: e.target.value })
+                                          }
+                                          className="w-full rounded border border-white/[0.14] bg-[#0F1115] px-2 py-1 text-[12px] text-[#ECEEF2] focus:border-[#C9A462]/60 focus:outline-none"
+                                        />
+                                      </div>
+                                      <div className="sm:col-span-2">
+                                        <label className="mb-1 block text-[10.5px] text-[#8F98AB]">
+                                          Título del capítulo
+                                        </label>
+                                        <input
+                                          type="text"
+                                          value={editDraft.title}
+                                          onChange={(e) =>
+                                            setEditDraft({ ...editDraft, title: e.target.value })
+                                          }
+                                          className="w-full rounded border border-white/[0.14] bg-[#0F1115] px-2 py-1 text-[12px] text-[#ECEEF2] focus:border-[#C9A462]/60 focus:outline-none"
+                                        />
+                                      </div>
+                                      <div>
+                                        <label className="mb-1 block text-[10.5px] text-[#8F98AB]">
+                                          PDF (ini–fin)
+                                        </label>
+                                        <div className="flex items-center gap-1">
+                                          <input
+                                            type="number"
+                                            min={1}
+                                            value={editDraft.startPage}
+                                            onChange={(e) =>
+                                              setEditDraft({ ...editDraft, startPage: e.target.value })
+                                            }
+                                            className="w-full rounded border border-white/[0.14] bg-[#0F1115] px-1.5 py-1 font-mono text-[12px] tabular-nums text-[#ECEEF2] focus:border-[#C9A462]/60 focus:outline-none"
+                                          />
+                                          <span className="text-[#6E7789]">–</span>
+                                          <input
+                                            type="number"
+                                            min={1}
+                                            value={editDraft.endPage}
+                                            onChange={(e) =>
+                                              setEditDraft({ ...editDraft, endPage: e.target.value })
+                                            }
+                                            className="w-full rounded border border-white/[0.14] bg-[#0F1115] px-1.5 py-1 font-mono text-[12px] tabular-nums text-[#ECEEF2] focus:border-[#C9A462]/60 focus:outline-none"
+                                          />
+                                        </div>
+                                      </div>
+                                      <div>
+                                        <label className="mb-1 block text-[10.5px] text-[#8F98AB]">
+                                          Libro (ini–fin)
+                                        </label>
+                                        <div className="flex items-center gap-1">
+                                          <input
+                                            type="text"
+                                            placeholder="16"
+                                            value={editDraft.printedStartPage}
+                                            onChange={(e) =>
+                                              setEditDraft({
+                                                ...editDraft,
+                                                printedStartPage: e.target.value,
+                                              })
+                                            }
+                                            className="w-full rounded border border-white/[0.14] bg-[#0F1115] px-1.5 py-1 font-mono text-[12px] tabular-nums text-[#ECEEF2] focus:border-[#C9A462]/60 focus:outline-none"
+                                          />
+                                          <span className="text-[#6E7789]">–</span>
+                                          <input
+                                            type="text"
+                                            placeholder="23"
+                                            value={editDraft.printedEndPage}
+                                            onChange={(e) =>
+                                              setEditDraft({
+                                                ...editDraft,
+                                                printedEndPage: e.target.value,
+                                              })
+                                            }
+                                            className="w-full rounded border border-white/[0.14] bg-[#0F1115] px-1.5 py-1 font-mono text-[12px] tabular-nums text-[#ECEEF2] focus:border-[#C9A462]/60 focus:outline-none"
+                                          />
+                                        </div>
+                                      </div>
+                                    </div>
+                                    <div className="mt-3 flex items-center justify-end gap-2">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingChapterId(null);
+                                          setEditDraft(null);
+                                        }}
+                                        className="rounded border border-white/[0.12] bg-[#14171D] px-3 py-1 text-[11.5px] text-[#C8D0DF] hover:text-[#ECEEF2]"
+                                      >
+                                        Cancelar
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={handleSaveChapterEdit}
+                                        className="inline-flex items-center gap-1.5 rounded bg-[#C9A462] px-3 py-1 text-[11.5px] font-semibold text-[#111317] hover:bg-[#D8B779]"
+                                      >
+                                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                                        Guardar cambios
+                                      </button>
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            }
+
+                            return (
+                              <tr key={ch.id} className="transition-colors hover:bg-white/[0.025]">
+                                <td className="px-4 py-2.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenSavedChapter(ch)}
+                                    className="text-left font-medium text-[#ECEEF2] hover:text-[#C9A462] hover:underline"
+                                  >
+                                    {ch.number} — {ch.title}
+                                  </button>
+                                  {ch.sourceFileName && (
+                                    <div className="text-[11px] text-[#7C8699]">
+                                      {ch.sourceFileName}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="px-3 py-2.5 text-[#9BA3B4]">
+                                  {ch.extractionMethod === 'vision'
+                                    ? 'Visión (sin OCR)'
+                                    : getDocumentFormatLabel(ch.sourceFormat)}
+                                </td>
+                                <td className="px-3 py-2.5 font-mono text-[12px] tabular-nums text-[#9BA3B4]">
+                                  <div>{formatPdfRange(ch.startPage, ch.endPage)}</div>
+                                  {printed && (
+                                    <div className="text-[11px] text-[#D8B779]">{printed}</div>
+                                  )}
+                                </td>
+                                <td className="px-3 py-2.5 text-right font-mono tabular-nums text-[#C8D0DF]">
+                                  {ch.extractedMovesCount}
+                                </td>
+                                <td className="px-3 py-2.5 text-right font-mono tabular-nums text-[#C8D0DF]">
+                                  <span className="inline-flex items-center gap-1">
+                                    {ch.detectedDiagrams > 0 && (
+                                      <ImageIcon className="h-3 w-3 text-[#7DA2D6]" aria-hidden="true" />
+                                    )}
+                                    {ch.detectedDiagrams}
+                                  </span>
+                                </td>
+                                <td className={`whitespace-nowrap px-3 py-2.5 font-medium ${st.colorClass}`}>
+                                  {st.label}
+                                </td>
+                                <td className="px-4 py-2.5 text-right">
+                                  {isConfirmingDelete ? (
+                                    <div className="inline-flex items-center gap-1.5 rounded border border-[#D98C5F]/40 bg-[#D98C5F]/[0.08] px-2 py-1 text-[11px] text-[#E8B28F]">
+                                      <span>¿Eliminar?</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleConfirmDeleteChapter(ch)}
+                                        className="rounded bg-[#D98C5F] px-1.5 py-0.5 font-semibold text-[#111317] hover:bg-[#E5A780]"
+                                      >
+                                        Sí
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeleteChapterId(null)}
+                                        className="px-1 text-[#C8D0DF] hover:text-[#ECEEF2]"
+                                      >
+                                        No
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <div className="inline-flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleOpenSavedChapter(ch)}
+                                        className="rounded px-2 py-1 text-[11.5px] text-[#C8D0DF] hover:bg-white/[0.06] hover:text-[#ECEEF2]"
+                                      >
+                                        Revisar
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleStartEditChapter(ch)}
+                                        title="Editar volumen, título y páginas"
+                                        className="rounded p-1.5 text-[#8F98AB] hover:bg-white/[0.06] hover:text-[#C9A462]"
+                                      >
+                                        <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingChapterId(null);
+                                          setEditDraft(null);
+                                          setConfirmDeleteChapterId(ch.id);
+                                        }}
+                                        title="Eliminar capítulo"
+                                        className="rounded p-1.5 text-[#8F98AB] hover:bg-[#D98C5F]/15 hover:text-[#E5A780]"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                      </button>
+                                    </div>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </section>
       </div>
     </div>

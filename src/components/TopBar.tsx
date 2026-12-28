@@ -1,31 +1,35 @@
+import { Library } from 'lucide-react';
 import type { AppView } from '../types/database';
-import { Upload } from 'lucide-react';
 
 interface TopBarProps {
   activeView: AppView;
   onChangeView: (view: AppView) => void;
-  onOpenImport: () => void;
 }
 
-export function TopBar({ activeView, onChangeView, onOpenImport }: TopBarProps) {
+export function TopBar({ activeView, onChangeView }: TopBarProps) {
   const navItems: Array<{ id: AppView; label: string }> = [
     { id: 'study', label: 'Estudio' },
-    { id: 'library', label: 'Biblioteca de Marin' },
-    { id: 'sources', label: 'Fuentes' },
-    { id: 'import', label: 'Importar PGN' },
+    { id: 'search', label: 'Buscar' },
+    { id: 'train', label: 'Entrenar' },
+    { id: 'practice', label: 'Practicar IA' },
+    { id: 'my-games', label: 'Mis partidas' },
   ];
 
+  const isLibraryActive =
+    activeView === 'library' || activeView === 'sources' || activeView === 'import';
+
   return (
-    <header className="flex h-14 shrink-0 items-center justify-between gap-8 border-b border-white/[0.08] bg-[#12151B] px-5 lg:px-6">
+    <header className="flex h-14 shrink-0 items-center justify-between gap-8 border-b border-white/[0.08] bg-[#12151B] px-5 lg:px-7">
       <button
         type="button"
-        onClick={() => onChangeView('study')}
+        onClick={() => onChangeView('home')}
+        title="Volver a Tu Repertorio"
         className="whitespace-nowrap shrink-0 font-serif text-[19px] font-semibold tracking-tight text-[#ECEEF2] transition-opacity hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C9A462]/60"
       >
         English Opening Database
       </button>
 
-      <nav aria-label="Navegación principal" className="hidden sm:flex items-center gap-7">
+      <nav aria-label="Navegación principal" className="hidden sm:flex items-center gap-8">
         {navItems.map((item) => {
           const isActive = activeView === item.id;
           return (
@@ -52,11 +56,16 @@ export function TopBar({ activeView, onChangeView, onOpenImport }: TopBarProps) 
       <div className="flex items-center shrink-0">
         <button
           type="button"
-          onClick={onOpenImport}
-          className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md bg-[#C9A462] px-3.5 py-1.5 text-[13px] font-semibold text-[#111317] transition-colors hover:bg-[#D8B779] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C9A462]/80"
+          onClick={() => onChangeView(isLibraryActive ? activeView : 'library')}
+          className={`inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md border px-3 py-1.5 text-[12.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C9A462]/70 ${
+            isLibraryActive
+              ? 'border-[#C9A462]/50 bg-[#C9A462]/14 text-[#F4EBD7]'
+              : 'border-white/[0.12] bg-[#161920] text-[#C8D0DF] hover:border-white/[0.22] hover:bg-[#1D212A] hover:text-[#ECEEF2]'
+          }`}
         >
-          <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>Cargar PGN</span>
+          <Library className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span className="hidden sm:inline">Biblioteca / Importar</span>
+          <span className="sm:hidden">Biblioteca</span>
         </button>
       </div>
     </header>
