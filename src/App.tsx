@@ -39,7 +39,6 @@ import {
   findNodeWithContext,
 } from './lib/deleteVariation';
 import { prioritizePositionRecordForActiveLine } from './lib/studyContinuationPriority';
-import { DEMO_TEST_PGN } from './data/demoPgn';
 import {
   deleteMyGameAsync,
   deleteSm2RecordsByKeysAsync,
@@ -1058,35 +1057,6 @@ export default function App() {
     showToast(`Capítulo eliminado de IndexedDB: ${displayLabel}.`);
   };
 
-  const handleRemoveDemoLines = () => {
-    setDb((prev) => ({
-      ...prev,
-      lines: prev.lines.filter((l) => l.sourceId !== 'demo-test'),
-    }));
-    setPath([]);
-    setCurrentStepIndex(-1);
-    setActiveNodeId(null);
-    showToast('PGN de prueba retirado.');
-  };
-
-  const handleRestoreDemoLines = () => {
-    const parsed = parsePgnText(DEMO_TEST_PGN, {
-      sourceId: 'demo-test',
-      defaultChapter: 'Prueba técnica',
-      defaultPage: 'Demo',
-    });
-    setDb((prev) => ({
-      ...prev,
-      lines: [...prev.lines.filter((l) => l.sourceId !== 'demo-test'), ...parsed.lines],
-    }));
-    setActiveSourceFilter((prev) => {
-      const next = new Set(prev);
-      next.add('demo-test');
-      return next;
-    });
-    showToast('PGN de prueba restaurado.');
-  };
-
   const handleImportDatabaseJson = async (file: File) => {
     try {
       const text = await file.text();
@@ -1797,8 +1767,6 @@ export default function App() {
               lines={db.lines}
               onOpenImportForSource={handleOpenImportForSource}
               onDeleteLine={handleDeleteLine}
-              onRemoveDemoLines={handleRemoveDemoLines}
-              onRestoreDemoLines={handleRestoreDemoLines}
               onExportDatabaseJson={() => exportDatabaseAsJson(db, myGames, sm2Records)}
               onImportDatabaseJson={handleImportDatabaseJson}
               onOpenLineInStudy={(line) => {

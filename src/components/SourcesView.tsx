@@ -1,5 +1,5 @@
 import { useRef } from 'react';
-import { Download, Trash2, Upload, RotateCcw, BookOpen, FileDown } from 'lucide-react';
+import { Download, Trash2, Upload, BookOpen, FileDown } from 'lucide-react';
 import type { BookSource, ImportedLine } from '../types/database';
 import { exportLineToPgn } from '../lib/pgnParser';
 import { downloadTextFile } from '../lib/storage';
@@ -9,8 +9,6 @@ interface SourcesViewProps {
   lines: ImportedLine[];
   onOpenImportForSource: (sourceId: string) => void;
   onDeleteLine: (lineId: string) => void;
-  onRemoveDemoLines: () => void;
-  onRestoreDemoLines: () => void;
   onExportDatabaseJson: () => void;
   onImportDatabaseJson: (file: File) => void;
   onOpenLineInStudy: (line: ImportedLine) => void;
@@ -21,14 +19,11 @@ export function SourcesView({
   lines,
   onOpenImportForSource,
   onDeleteLine,
-  onRemoveDemoLines,
-  onRestoreDemoLines,
   onExportDatabaseJson,
   onImportDatabaseJson,
   onOpenLineInStudy,
 }: SourcesViewProps) {
   const jsonInputRef = useRef<HTMLInputElement | null>(null);
-  const hasDemoLines = lines.some((l) => l.sourceId === 'demo-test');
 
   const handleExportLine = (line: ImportedLine) => {
     const src = sources.find((s) => s.id === line.sourceId);
@@ -169,26 +164,6 @@ export function SourcesView({
                     <Upload className="h-3.5 w-3.5" aria-hidden="true" />
                     Importar PGN aquí
                   </button>
-                  {src.isDemo && hasDemoLines && (
-                    <button
-                      type="button"
-                      onClick={onRemoveDemoLines}
-                      className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[12px] text-[#9BA3B4] transition-colors hover:bg-white/[0.04] hover:text-[#E5A780]"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      Retirar prueba
-                    </button>
-                  )}
-                  {src.isDemo && !hasDemoLines && (
-                    <button
-                      type="button"
-                      onClick={onRestoreDemoLines}
-                      className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[12px] text-[#9BA3B4] transition-colors hover:bg-white/[0.04] hover:text-[#ECEEF2]"
-                    >
-                      <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                      Restaurar PGN de prueba
-                    </button>
-                  )}
                 </div>
               </div>
             );

@@ -137,11 +137,27 @@ function normalizeDatabaseState(raw: unknown): DatabaseState | null {
   if (!Array.isArray(candidate.sources) || !Array.isArray(candidate.lines)) {
     return null;
   }
+  const rawLines = candidate.lines as ImportedLine[];
+  const removedDemoLineIds = new Set(
+    rawLines.filter((l) => l.sourceId === 'demo-test').map((l) => l.id)
+  );
+  const filteredSources = (candidate.sources as BookSource[]).filter((s) => s.id !== 'demo-test');
+  const filteredLines = rawLines.filter((l) => l.sourceId !== 'demo-test');
+  const filteredChapters = Array.isArray(candidate.chapters)
+    ? (candidate.chapters as ChapterRecord[]).filter((c) => c.bookId !== 'demo-test')
+    : [];
+  const rawLastOpened =
+    candidate.lastOpened &&
+    typeof candidate.lastOpened === 'object' &&
+    typeof (candidate.lastOpened as { lineId?: unknown }).lineId === 'string'
+      ? (candidate.lastOpened as DatabaseState['lastOpened'])
+      : undefined;
+
   return {
     version: typeof candidate.version === 'number' && Number.isFinite(candidate.version) ? candidate.version : 1,
-    sources: ensureBuiltinSources(candidate.sources as BookSource[]),
-    lines: candidate.lines as ImportedLine[],
-    chapters: Array.isArray(candidate.chapters) ? (candidate.chapters as ChapterRecord[]) : [],
+    sources: ensureBuiltinSources(filteredSources),
+    lines: filteredLines,
+    chapters: filteredChapters,
     bookMeta:
       candidate.bookMeta && typeof candidate.bookMeta === 'object'
         ? (candidate.bookMeta as DatabaseState['bookMeta'])
@@ -160,10 +176,8 @@ function normalizeDatabaseState(raw: unknown): DatabaseState | null {
         ? (candidate.preferences as DatabaseState['preferences'])
         : undefined,
     lastOpened:
-      candidate.lastOpened &&
-      typeof candidate.lastOpened === 'object' &&
-      typeof (candidate.lastOpened as { lineId?: unknown }).lineId === 'string'
-        ? (candidate.lastOpened as DatabaseState['lastOpened'])
+      rawLastOpened && !removedDemoLineIds.has(rawLastOpened.lineId)
+        ? rawLastOpened
         : undefined,
   };
 }

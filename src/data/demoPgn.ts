@@ -1,14 +1,9 @@
 import type { BookSource, DatabaseState } from '../types/database';
-import { parsePgnText } from '../lib/pgnParser';
 
 /**
  * The three Marin book volumes are intentionally created EMPTY so that no
  * theoretical recommendations, chapters, or pages are fabricated. The user
  * will populate them with real PGN files extracted/transcribed from the books.
- *
- * A separate technical demo source ("Prueba") is included strictly to verify
- * the nested RAV PGN parser, comments, NAGs, and cross-source transposition
- * merging in the interactive preview.
  */
 export const DEFAULT_SOURCES: BookSource[] = [
   {
@@ -40,16 +35,6 @@ export const DEFAULT_SOURCES: BookSource[] = [
     subtitle: 'Pendiente de importar PGN del libro',
     accentColor: '#8FB996',
     isBuiltinMarin: true,
-  },
-  {
-    id: 'demo-test',
-    shortLabel: 'Prueba',
-    title: 'PGN de prueba (Verificación técnica)',
-    author: 'Datos de demostración',
-    volume: 'Archivo de prueba',
-    subtitle: 'Ejemplo técnico con ramificaciones anidadas — no procede de Marin',
-    accentColor: '#B398B8',
-    isDemo: true,
   },
 ];
 
@@ -98,15 +83,9 @@ export const DEMO_TEST_PGN = `[Event "Prueba 1: Ramificaciones anidadas (no es t
 `;
 
 export function createInitialDatabaseState(): DatabaseState {
-  const parsed = parsePgnText(DEMO_TEST_PGN, {
-    sourceId: 'demo-test',
-    defaultChapter: 'Prueba técnica',
-    defaultPage: 'Demo',
-  });
-
   return {
     version: 1,
     sources: [...DEFAULT_SOURCES],
-    lines: parsed.lines,
+    lines: [],
   };
 }
