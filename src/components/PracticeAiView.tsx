@@ -3,6 +3,7 @@ import { Chess, type Square } from 'chess.js';
 import { Chessboard, type Arrow, type PieceDropHandlerArgs, type SquareHandlerArgs } from 'react-chessboard';
 import {
   AlertTriangle,
+  BookOpen,
   Bot,
   Check,
   CheckCircle2,
@@ -20,8 +21,19 @@ import {
   Undo2,
   XCircle,
 } from 'lucide-react';
-import type { BoardThemeId } from '../types/database';
+import type { BoardThemeId, BookSource, ChapterRecord, ImportedLine } from '../types/database';
 import { getLegalPromotion, getMoveNumberAndTurn, getTurnFromFen, STANDARD_STARTING_FEN } from '../lib/chessUtils';
+import { buildDatabaseIndex, type DatabaseIndex } from '../lib/databaseIndex';
+import { mergeLinesByChapter } from '../lib/chapterTreeMerger';
+import { buildSearchIndex } from '../lib/searchIndex';
+import {
+  computeTheoryStatusFromHistory,
+  countPlayableLines,
+  evaluatePositionTheoryStatus,
+  pickRepertoireReply,
+  type TheoryExitState,
+  type TheoryPreference,
+} from '../lib/practiceTheoryBook';
 import { BOARD_THEMES } from '../lib/studyHelpers';
 import {
   analyzeGameMoves,
@@ -37,6 +49,10 @@ import {
 interface PracticeAiViewProps {
   studyCurrentFen: string;
   boardTheme: BoardThemeId;
+  sources: BookSource[];
+  chapters: ChapterRecord[];
+  lines: ImportedLine[];
+  repertoireIndex: DatabaseIndex;
 }
 
 type StartSource = 'standard' | 'study' | 'custom';
@@ -224,8 +240,72 @@ function buildFullPgn(params: {
   return `${pgn} ${result}`.trim();
 }
 
-export function PracticeAiView({ studyCurrentFen, boardTheme }: PracticeAiViewProps) {
+export function PracticeAiView({
+  studyCurrentFen,
+  boardTheme,
+  sources,
+  chapters,
+  lines,
+  repertoireIndex,
+}: PracticeAiViewProps) {
   const themeConfig = BOARD_THEMES[boardTheme] ?? BOARD_THEMES.slate;
+
+  // Repertoire scope selectors (defaults to entire uploaded repertoire)
+  const searchIndex = useMemo(
+    () => buildSearchIndex(sources, chapters, lines),
+    [sources, chapters, lines]
+  );
+
+  const volumeOptions = useMemo(() => {
+    const order = ['marin-vol-1', 'marin-vol-2', 'marin-vol-3'];
+    return [...searchIndex.volumes].sort((a, b) => {
+      const ia = order.indexOf(a.id);
+      const ib = order.indexOf(b.id);
+      if (ia !== -1 && ib !== -1) return ia - ib;
+      if (ia !== -1) return -1;
+      if (ib !== -1) return 1;
+      return 0;
+    });
+  }, [searchIndex.volumes]);
+
+  const [selectedVolumeId, setSelectedVolumeId] = useState<string>('all');
+  const [selectedChapterKey, setSelectedChapterKey] = useState<string>('all');
+  const [theoryPreference, setTheoryPreference] = useState<TheoryPreference>('mainline');
+
+  const availableChapters = useMemo(() => {
+    if (selectedVolumeId === 'all') return searchIndex.allChapters;
+    return searchIndex.chaptersByVolume.get(selectedVolumeId) ?? [];
+  }, [searchIndex, selectedVolumeId]);
+
+  const scopedLines = useMemo(() => {
+    if (selectedVolumeId === 'all' && selectedChapterKey === 'all') {
+      return lines;
+    }
+    return searchIndex.lines
+      .filter((entry) => {
+        if (selectedVolumeId !== 'all' && entry.volumeId !== selectedVolumeId) return false;
+        if (selectedChapterKey !== 'all' && entry.chapterKey !== selectedChapterKey) return false;
+        return entry.line.rootNodes.length > 0;
+      })
+      .map((entry) => entry.line);
+  }, [selectedVolumeId, selectedChapterKey, lines, searchIndex.lines]);
+
+  const scopedPlayableCount = useMemo(
+    () => countPlayableLines(scopedLines),
+    [scopedLines]
+  );
+
+  const activeTheoryIndex = useMemo(() => {
+    if (selectedVolumeId === 'all' && selectedChapterKey === 'all') {
+      return repertoireIndex;
+    }
+    const unified = mergeLinesByChapter(scopedLines);
+    return buildDatabaseIndex(
+      sources,
+      unified,
+      new Set(sources.map((s) => s.id))
+    );
+  }, [selectedVolumeId, selectedChapterKey, repertoireIndex, scopedLines, sources]);
 
   // Setup configuration
   const studyDiffersFromStart = useMemo(() => {
@@ -261,6 +341,13 @@ export function PracticeAiView({ studyCurrentFen, boardTheme }: PracticeAiViewPr
   const [viewPlyIndex, setViewPlyIndex] = useState<number | null>(null); // null = live end
   const [isEngineThinking, setIsEngineThinking] = useState(false);
   const [engineError, setEngineError] = useState<string | null>(null);
+  const [theoryStatus, setTheoryStatus] = useState<TheoryExitState>({
+    mode: 'out_of_theory',
+    reason: 'no_repertoire',
+    exitPlyIndex: null,
+    exitMoveLabel: null,
+    lastChapterLabel: null,
+  });
 
   // Analysis state
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -278,6 +365,8 @@ export function PracticeAiView({ studyCurrentFen, boardTheme }: PracticeAiViewPr
   const [geminiError, setGeminiError] = useState<string | null>(null);
 
   const engineRef = useRef<StockfishWorkerController | null>(null);
+  const engineReadyForGameRef = useRef(false);
+  const theoryActiveRef = useRef(false);
   const gameEpochRef = useRef(0);
   const analysisCancelRef = useRef(false);
   const movesEndRef = useRef<HTMLDivElement | null>(null);
@@ -388,11 +477,94 @@ export function PracticeAiView({ studyCurrentFen, boardTheme }: PracticeAiViewPr
         return;
       }
 
-      setIsEngineThinking(true);
       setEngineError(null);
+
+      // 1. Strict repertoire-first priority: while still inside uploaded theory,
+      // reply exclusively with a recorded move and NEVER ask Stockfish to improvise.
+      if (theoryActiveRef.current) {
+        const bookReply = pickRepertoireReply({
+          fen: currentFen,
+          index: activeTheoryIndex,
+          preference: theoryPreference,
+        });
+
+        if (bookReply.status === 'in_theory' && bookReply.move) {
+          setIsEngineThinking(true);
+          await new Promise((resolve) => window.setTimeout(resolve, 160));
+          if (gameEpochRef.current !== epoch) return;
+
+          try {
+            const chess = new Chess(currentFen);
+            const moved = chess.move({
+              from: bookReply.move.from,
+              to: bookReply.move.to,
+              promotion: bookReply.move.promotion,
+            });
+            if (moved) {
+              const { moveNumber, turn } = getMoveNumberAndTurn(moved.before);
+              const record: PlayedMoveRecord = {
+                plyIndex: currentMoves.length,
+                moveNumber,
+                turn,
+                san: moved.san,
+                uci: `${moved.from}${moved.to}${moved.promotion ?? ''}`,
+                from: moved.from,
+                to: moved.to,
+                promotion: moved.promotion,
+                fenBefore: moved.before,
+                fenAfter: moved.after,
+              };
+
+              const nextMoves = [...currentMoves, record];
+              setMoves(nextMoves);
+              setTheoryStatus({
+                mode: 'in_theory',
+                reason: null,
+                exitPlyIndex: null,
+                exitMoveLabel: null,
+                lastChapterLabel: bookReply.move.chapterLabel,
+              });
+              setIsEngineThinking(false);
+
+              const nextEnd = detectGameOver(moved.after);
+              if (nextEnd) {
+                setGameOver(nextEnd);
+                void runAnalysis(nextMoves, userColor);
+              }
+              return;
+            }
+          } catch {
+            // Fall through safely to Stockfish if chess.js rejects move
+          }
+        } else {
+          // Out of theory: switch permanently for the rest of this game to Stockfish free play
+          theoryActiveRef.current = false;
+          const lastMove = currentMoves[currentMoves.length - 1];
+          const lastLabel = lastMove
+            ? lastMove.turn === 'w'
+              ? `${lastMove.moveNumber}. ${lastMove.san}`
+              : `${lastMove.moveNumber}... ${lastMove.san}`
+            : 'Posición inicial';
+          setTheoryStatus((prev) => ({
+            mode: 'out_of_theory',
+            reason: bookReply.status === 'end_of_line' ? 'end_of_line' : 'user_deviated',
+            exitPlyIndex: lastMove ? lastMove.plyIndex : -1,
+            exitMoveLabel: lastLabel,
+            lastChapterLabel: prev.lastChapterLabel,
+          }));
+        }
+      }
+
+      // 2. Free play with local Stockfish (only reached once out of theory or end of line)
+      setIsEngineThinking(true);
 
       try {
         const engine = ensureEngine();
+        if (!engineReadyForGameRef.current) {
+          await engine.resetGame();
+          if (gameEpochRef.current !== epoch) return;
+          engineReadyForGameRef.current = true;
+        }
         const result = await engine.searchFen(currentFen, {
           skillLevel: difficulty.skillLevel,
           depth: difficulty.depth,
@@ -456,7 +628,7 @@ export function PracticeAiView({ studyCurrentFen, boardTheme }: PracticeAiViewPr
         setIsEngineThinking(false);
       }
     },
-    [difficulty, ensureEngine, runAnalysis, userColor]
+    [activeTheoryIndex, theoryPreference, difficulty, ensureEngine, runAnalysis, userColor]
   );
 
   const handleStartGame = useCallback(
@@ -479,6 +651,17 @@ export function PracticeAiView({ studyCurrentFen, boardTheme }: PracticeAiViewPr
       analysisCancelRef.current = true;
       gameEpochRef.current += 1;
       const epoch = gameEpochRef.current;
+      engineRef.current?.stop();
+      engineReadyForGameRef.current = false;
+
+      const initialTheory = computeTheoryStatusFromHistory({
+        startFen: chosenFen,
+        moves: [],
+        index: activeTheoryIndex,
+        hasScopedLines: scopedPlayableCount > 0,
+      });
+      theoryActiveRef.current = initialTheory.mode === 'in_theory';
+      setTheoryStatus(initialTheory);
 
       setGameActive(true);
       setGameStartFen(chosenFen);
@@ -497,28 +680,13 @@ export function PracticeAiView({ studyCurrentFen, boardTheme }: PracticeAiViewPr
       setGeminiError(null);
       setIsEngineThinking(false);
 
-      try {
-        const engine = ensureEngine();
-        await engine.resetGame();
-      } catch (err) {
-        if (gameEpochRef.current !== epoch) return;
-        setEngineError(
-          err instanceof Error
-            ? err.message
-            : 'No se pudo inicializar Stockfish WASM en el navegador.'
-        );
-        return;
-      }
-
-      if (gameEpochRef.current !== epoch) return;
-
       const startEnd = detectGameOver(chosenFen);
       if (startEnd) {
         setGameOver(startEnd);
         return;
       }
 
-      // If it is the engine's turn in the chosen starting position, ask it to move immediately
+      // If it is the opponent's turn in the chosen starting position, respond via theory first (or Stockfish if out of book)
       if (getTurnFromFen(chosenFen) !== color) {
         void requestEngineMove(chosenFen, [], epoch);
       }
@@ -529,7 +697,8 @@ export function PracticeAiView({ studyCurrentFen, boardTheme }: PracticeAiViewPr
       studyDiffersFromStart,
       studyCurrentFen,
       customFenInput,
-      ensureEngine,
+      activeTheoryIndex,
+      scopedPlayableCount,
       requestEngineMove,
     ]
   );
@@ -566,6 +735,33 @@ export function PracticeAiView({ studyCurrentFen, boardTheme }: PracticeAiViewPr
         setPendingPromotion(null);
         setViewPlyIndex(null);
 
+        // Immediately reflect whether the user's move stayed inside theory or deviated
+        if (theoryActiveRef.current) {
+          const check = evaluatePositionTheoryStatus(moved.after, activeTheoryIndex);
+          if (check.status === 'in_theory') {
+            setTheoryStatus({
+              mode: 'in_theory',
+              reason: null,
+              exitPlyIndex: null,
+              exitMoveLabel: null,
+              lastChapterLabel: check.chapterLabel,
+            });
+          } else {
+            theoryActiveRef.current = false;
+            const label =
+              record.turn === 'w'
+                ? `${record.moveNumber}. ${record.san}`
+                : `${record.moveNumber}... ${record.san}`;
+            setTheoryStatus((prev) => ({
+              mode: 'out_of_theory',
+              reason: check.status === 'end_of_line' ? 'end_of_line' : 'user_deviated',
+              exitPlyIndex: record.plyIndex,
+              exitMoveLabel: label,
+              lastChapterLabel: check.chapterLabel ?? prev.lastChapterLabel,
+            }));
+          }
+        }
+
         const nextEnd = detectGameOver(moved.after);
         if (nextEnd) {
           setGameOver(nextEnd);
@@ -580,7 +776,15 @@ export function PracticeAiView({ studyCurrentFen, boardTheme }: PracticeAiViewPr
         return false;
       }
     },
-    [canUserMove, liveFen, moves, requestEngineMove, runAnalysis, userColor]
+    [
+      canUserMove,
+      liveFen,
+      moves,
+      activeTheoryIndex,
+      requestEngineMove,
+      runAnalysis,
+      userColor,
+    ]
   );
 
   const handleUndoMove = () => {
@@ -607,12 +811,22 @@ export function PracticeAiView({ studyCurrentFen, boardTheme }: PracticeAiViewPr
     if (lastMove.turn !== userColor && moves.length >= 2) {
       popCount = 2;
     } else if (lastMove.turn !== userColor && moves.length === 1) {
-      // Do not undo the engine's sole opening move when the user has not moved yet
+      // Do not undo the opponent's sole opening move when the user has not moved yet
       return;
     }
 
     const nextMoves = moves.slice(0, moves.length - popCount);
     setMoves(nextMoves);
+
+    // Recompute whether the undone position is back inside theory or still outside
+    const restoredTheory = computeTheoryStatusFromHistory({
+      startFen: gameStartFen,
+      moves: nextMoves,
+      index: activeTheoryIndex,
+      hasScopedLines: scopedPlayableCount > 0,
+    });
+    theoryActiveRef.current = restoredTheory.mode === 'in_theory';
+    setTheoryStatus(restoredTheory);
 
     // Ensure if after undo it's somehow still engine's turn, it moves cleanly
     const nextFen = nextMoves.length > 0 ? nextMoves[nextMoves.length - 1].fenAfter : gameStartFen;
@@ -1029,10 +1243,84 @@ export function PracticeAiView({ studyCurrentFen, boardTheme }: PracticeAiViewPr
           </div>
         </section>
 
+        {/* Repertoire / Theory Scope */}
+        <section className="flex flex-col gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold uppercase tracking-[0.08em] text-[#9BA3B4]">
+              <BookOpen className="h-3.5 w-3.5 text-[#C9A462]" aria-hidden="true" />
+              Repertorio teórico
+            </span>
+            <span className="font-mono text-[10.5px] tabular-nums text-[#7E8799]">
+              {scopedPlayableCount} {scopedPlayableCount === 1 ? 'línea' : 'líneas'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 gap-1.5">
+            <select
+              aria-label="Volumen del repertorio teórico"
+              value={selectedVolumeId}
+              onChange={(e) => {
+                setSelectedVolumeId(e.target.value);
+                setSelectedChapterKey('all');
+              }}
+              className="w-full rounded-md border border-white/[0.1] bg-[#0F1218] px-2.5 py-1.5 text-[12px] text-[#ECEEF2] focus:border-[#C9A462]/60 focus:outline-none"
+            >
+              <option value="all">Todos los volúmenes</option>
+              {volumeOptions.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {v.label}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Capítulo del repertorio teórico"
+              value={selectedChapterKey}
+              onChange={(e) => setSelectedChapterKey(e.target.value)}
+              className="w-full rounded-md border border-white/[0.1] bg-[#0F1218] px-2.5 py-1.5 text-[12px] text-[#ECEEF2] focus:border-[#C9A462]/60 focus:outline-none"
+            >
+              <option value="all">
+                Todos los capítulos ({availableChapters.length})
+              </option>
+              {availableChapters.map((ch) => (
+                <option key={ch.key} value={ch.key}>
+                  {ch.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5">
+            {(
+              [
+                { id: 'mainline', label: 'Línea principal' },
+                { id: 'random', label: 'Variantes al azar' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setTheoryPreference(opt.id)}
+                className={`rounded-md border px-2 py-1.5 text-[11px] font-medium transition-colors ${
+                  theoryPreference === opt.id
+                    ? 'border-[#C9A462]/55 bg-[#C9A462]/14 text-[#F4EBD7]'
+                    : 'border-white/[0.08] bg-[#1A1E26] text-[#9BA3B4] hover:border-white/[0.16] hover:text-[#ECEEF2]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <p className="text-[11px] leading-snug text-[#7E8799]">
+            La IA responde únicamente con jugadas de tu repertorio mientras la posición siga en teoría.
+          </p>
+        </section>
+
         {/* Difficulty Selector */}
         <section className="flex flex-col gap-2">
           <span className="text-[11.5px] font-semibold uppercase tracking-[0.08em] text-[#9BA3B4]">
-            Dificultad
+            Dificultad (fuera de teoría)
           </span>
           <div className="grid grid-cols-2 gap-1.5">
             {DIFFICULTY_PRESETS.map((preset) => (
@@ -1126,7 +1414,7 @@ export function PracticeAiView({ studyCurrentFen, boardTheme }: PracticeAiViewPr
         <div className="flex w-full max-w-[660px] flex-col gap-3">
           {/* Status bar above board */}
           <div className="flex min-h-[28px] flex-wrap items-center justify-between gap-2 text-[12.5px]">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {!gameActive ? (
                 <span className="text-[#9BA3B4]">
                   Configura tu partida a la izquierda y pulsa{' '}
@@ -1140,7 +1428,9 @@ export function PracticeAiView({ studyCurrentFen, boardTheme }: PracticeAiViewPr
               ) : isEngineThinking ? (
                 <span className="inline-flex items-center gap-2 text-[#C9A462]">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                  Stockfish está pensando ({difficulty.label})…
+                  {theoryStatus.mode === 'in_theory'
+                    ? 'Buscando en tu repertorio…'
+                    : `Stockfish está pensando (${difficulty.label})…`}
                 </span>
               ) : (
                 <span className="text-[#C8D0DF]">
@@ -1149,6 +1439,50 @@ export function PracticeAiView({ studyCurrentFen, boardTheme }: PracticeAiViewPr
                     {activeTurn === 'w' ? 'blancas' : 'negras'}
                   </strong>
                   {activeTurn === userColor ? ' (tu turno)' : ''}
+                </span>
+              )}
+
+              {gameActive && (
+                <span
+                  title={
+                    theoryStatus.mode === 'in_theory'
+                      ? 'La IA responde exclusivamente con jugadas registradas en tu repertorio.'
+                      : theoryStatus.reason === 'end_of_line'
+                        ? 'Se alcanzó el final de la línea guardada; Stockfish juega libremente.'
+                        : theoryStatus.reason === 'no_repertoire'
+                          ? 'No hay líneas en el ámbito seleccionado; Stockfish juega libremente.'
+                          : 'Posición fuera de las líneas guardadas; Stockfish juega libremente.'
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 text-[11px] font-medium ${
+                    theoryStatus.mode === 'in_theory'
+                      ? 'border-[#5FB88A]/40 bg-[#5FB88A]/12 text-[#8ED0AC]'
+                      : 'border-white/[0.1] bg-[#191D26] text-[#9BA3B4]'
+                  }`}
+                >
+                  {theoryStatus.mode === 'in_theory' ? (
+                    <>
+                      <BookOpen className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      <span>En teoría</span>
+                      {theoryStatus.lastChapterLabel && (
+                        <span className="max-w-[160px] truncate text-[#BFE5CE]/85">
+                          · {theoryStatus.lastChapterLabel}
+                        </span>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <Bot className="h-3 w-3 shrink-0 text-[#C9A462]" aria-hidden="true" />
+                      <span>Fuera de teoría (IA libre)</span>
+                      {theoryStatus.exitMoveLabel && (
+                        <span className="text-[#7E8799]">
+                          ·{' '}
+                          {theoryStatus.reason === 'end_of_line'
+                            ? `fin tras ${theoryStatus.exitMoveLabel}`
+                            : `tras ${theoryStatus.exitMoveLabel}`}
+                        </span>
+                      )}
+                    </>
+                  )}
                 </span>
               )}
             </div>

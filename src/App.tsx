@@ -1747,6 +1747,10 @@ export default function App() {
         <PracticeAiView
           studyCurrentFen={currentFen}
           boardTheme={boardTheme}
+          sources={db.sources}
+          chapters={db.chapters ?? []}
+          lines={db.lines}
+          repertoireIndex={fullRepertoireIndex}
         />
       )}
 
