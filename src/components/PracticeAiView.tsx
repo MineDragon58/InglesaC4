@@ -21,12 +21,19 @@ import {
   Undo2,
   XCircle,
 } from 'lucide-react';
-import type { BoardThemeId, BookSource, ChapterRecord, ImportedLine } from '../types/database';
+import type {
+  BoardThemeId,
+  BookSource,
+  ChapterRecord,
+  ImportedLine,
+  VariationNode,
+} from '../types/database';
 import { getLegalPromotion, getMoveNumberAndTurn, getTurnFromFen, STANDARD_STARTING_FEN } from '../lib/chessUtils';
 import { buildDatabaseIndex, type DatabaseIndex } from '../lib/databaseIndex';
 import { mergeLinesByChapter } from '../lib/chapterTreeMerger';
 import { buildSearchIndex } from '../lib/searchIndex';
 import {
+  analyzeGameTheoryDeviation,
   computeTheoryStatusFromHistory,
   countPlayableLines,
   evaluatePositionTheoryStatus,
@@ -53,6 +60,7 @@ interface PracticeAiViewProps {
   chapters: ChapterRecord[];
   lines: ImportedLine[];
   repertoireIndex: DatabaseIndex;
+  onOpenInStudy?: (line: ImportedLine, targetNode: VariationNode | null) => void;
 }
 
 type StartSource = 'standard' | 'study' | 'custom';
@@ -247,6 +255,7 @@ export function PracticeAiView({
   chapters,
   lines,
   repertoireIndex,
+  onOpenInStudy,
 }: PracticeAiViewProps) {
   const themeConfig = BOARD_THEMES[boardTheme] ?? BOARD_THEMES.slate;
 
@@ -358,6 +367,12 @@ export function PracticeAiView({
   const [analysis, setAnalysis] = useState<GameAnalysisSummary | null>(null);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [selectedMistakeId, setSelectedMistakeId] = useState<string | null>(null);
+  const [showTheoryInAnalysis, setShowTheoryInAnalysis] = useState(false);
+  const [selectedAltUci, setSelectedAltUci] = useState<string | null>(null);
+  const [theoryReplay, setTheoryReplay] = useState<{
+    altUci: string;
+    stepIndex: number; // -1 = fenBeforeDeviation, 0..N-1 = continuation step fenAfter
+  } | null>(null);
 
   // Gemini explanation state (optional single request)
   const [isExplaining, setIsExplaining] = useState(false);
@@ -381,6 +396,40 @@ export function PracticeAiView({
     [moves, gameStartFen]
   );
 
+  const theoryAnalysis = useMemo(
+    () =>
+      analyzeGameTheoryDeviation({
+        startFen: gameStartFen,
+        moves,
+        userColor,
+        index: activeTheoryIndex,
+        hasScopedLines: scopedPlayableCount > 0,
+        maxContinuationPlies: 8,
+      }),
+    [gameStartFen, moves, userColor, activeTheoryIndex, scopedPlayableCount]
+  );
+
+  const activeTheoryAlt = useMemo(() => {
+    if (theoryAnalysis.status !== 'user_deviated') return null;
+    if (selectedAltUci) {
+      const found = theoryAnalysis.alternatives.find((a) => a.uci === selectedAltUci);
+      if (found) return found;
+    }
+    return theoryAnalysis.primaryMove;
+  }, [theoryAnalysis, selectedAltUci]);
+
+  const replayTheoryAlt = useMemo(() => {
+    if (!theoryReplay || theoryAnalysis.status !== 'user_deviated') return null;
+    return (
+      theoryAnalysis.alternatives.find((a) => a.uci === theoryReplay.altUci) ??
+      theoryAnalysis.primaryMove
+    );
+  }, [theoryReplay, theoryAnalysis]);
+
+  const showTheoryCard =
+    moves.length > 0 &&
+    (gameOver !== null || isAnalyzing || analysis !== null || showTheoryInAnalysis);
+
   const selectedMistake = useMemo(
     () =>
       selectedMistakeId && analysis
@@ -390,16 +439,33 @@ export function PracticeAiView({
   );
 
   const displayedFen = useMemo(() => {
+    if (theoryReplay && replayTheoryAlt) {
+      if (theoryReplay.stepIndex < 0) {
+        return theoryAnalysis.fenBeforeDeviation ?? liveFen;
+      }
+      const step = replayTheoryAlt.continuation[theoryReplay.stepIndex];
+      if (step) return step.fenAfter;
+    }
     if (selectedMistake) return selectedMistake.fenBefore;
     if (viewPlyIndex !== null) {
       if (viewPlyIndex < 0) return gameStartFen;
       return moves[viewPlyIndex]?.fenAfter ?? liveFen;
     }
     return liveFen;
-  }, [selectedMistake, viewPlyIndex, gameStartFen, moves, liveFen]);
+  }, [
+    theoryReplay,
+    replayTheoryAlt,
+    theoryAnalysis.fenBeforeDeviation,
+    selectedMistake,
+    viewPlyIndex,
+    gameStartFen,
+    moves,
+    liveFen,
+  ]);
 
   const activeTurn = getTurnFromFen(liveFen);
-  const isAtLiveEnd = selectedMistake === null && viewPlyIndex === null;
+  const isAtLiveEnd =
+    theoryReplay === null && selectedMistake === null && viewPlyIndex === null;
   const canUserMove =
     gameActive && !gameOver && !isEngineThinking && isAtLiveEnd && activeTurn === userColor;
 
@@ -428,9 +494,11 @@ export function PracticeAiView({
     async (targetMoves: PlayedMoveRecord[], playerColor: 'w' | 'b') => {
       if (targetMoves.length === 0) return;
       analysisCancelRef.current = false;
+      setShowTheoryInAnalysis(true);
       setIsAnalyzing(true);
       setAnalysisError(null);
       setSelectedMistakeId(null);
+      setTheoryReplay(null);
       setGeminiExplanation(null);
       setGeminiError(null);
       setAnalysisProgress({ done: 0, total: targetMoves.length + 1 });
@@ -676,6 +744,9 @@ export function PracticeAiView({
       setAnalysis(null);
       setAnalysisError(null);
       setSelectedMistakeId(null);
+      setShowTheoryInAnalysis(false);
+      setSelectedAltUci(null);
+      setTheoryReplay(null);
       setGeminiExplanation(null);
       setGeminiError(null);
       setIsEngineThinking(false);
@@ -799,6 +870,9 @@ export function PracticeAiView({
     setAnalysis(null);
     setAnalysisError(null);
     setSelectedMistakeId(null);
+    setShowTheoryInAnalysis(false);
+    setSelectedAltUci(null);
+    setTheoryReplay(null);
     setGeminiExplanation(null);
     setGeminiError(null);
     setViewPlyIndex(null);
@@ -944,6 +1018,28 @@ export function PracticeAiView({
   const squareStyles = useMemo(() => {
     const styles: Record<string, React.CSSProperties> = {};
 
+    if (theoryReplay && replayTheoryAlt) {
+      if (theoryReplay.stepIndex < 0) {
+        const devMove =
+          theoryAnalysis.deviationPlyIndex !== null
+            ? moves[theoryAnalysis.deviationPlyIndex]
+            : null;
+        if (devMove) {
+          styles[devMove.from] = { backgroundColor: 'rgba(224, 108, 117, 0.24)' };
+          styles[devMove.to] = { backgroundColor: 'rgba(224, 108, 117, 0.36)' };
+        }
+        styles[replayTheoryAlt.from] = { backgroundColor: 'rgba(95, 184, 138, 0.28)' };
+        styles[replayTheoryAlt.to] = { backgroundColor: 'rgba(95, 184, 138, 0.42)' };
+      } else {
+        const step = replayTheoryAlt.continuation[theoryReplay.stepIndex];
+        if (step) {
+          styles[step.from] = { backgroundColor: 'rgba(95, 184, 138, 0.28)' };
+          styles[step.to] = { backgroundColor: 'rgba(95, 184, 138, 0.44)' };
+        }
+      }
+      return styles;
+    }
+
     if (selectedMistake) {
       styles[selectedMistake.playedFrom] = {
         backgroundColor: 'rgba(224, 108, 117, 0.28)',
@@ -987,9 +1083,42 @@ export function PracticeAiView({
     }
 
     return styles;
-  }, [selectedMistake, viewPlyIndex, moves, selectedSquare, canUserMove, legalMovesFromSelected]);
+  }, [
+    theoryReplay,
+    replayTheoryAlt,
+    theoryAnalysis.deviationPlyIndex,
+    selectedMistake,
+    viewPlyIndex,
+    moves,
+    selectedSquare,
+    canUserMove,
+    legalMovesFromSelected,
+  ]);
 
   const boardArrows = useMemo<Arrow[]>(() => {
+    if (theoryReplay && replayTheoryAlt) {
+      if (theoryReplay.stepIndex < 0) {
+        const arrows: Arrow[] = [];
+        const devMove =
+          theoryAnalysis.deviationPlyIndex !== null
+            ? moves[theoryAnalysis.deviationPlyIndex]
+            : null;
+        if (devMove) {
+          arrows.push({
+            startSquare: devMove.from,
+            endSquare: devMove.to,
+            color: 'rgba(224, 108, 117, 0.85)',
+          });
+        }
+        arrows.push({
+          startSquare: replayTheoryAlt.from,
+          endSquare: replayTheoryAlt.to,
+          color: 'rgba(95, 184, 138, 0.92)',
+        });
+        return arrows;
+      }
+      return [];
+    }
     if (!selectedMistake) return [];
     const meta = CLASSIFICATION_META[selectedMistake.classification];
     return [
@@ -1004,7 +1133,7 @@ export function PracticeAiView({
         color: 'rgba(95, 184, 138, 0.90)',
       },
     ];
-  }, [selectedMistake]);
+  }, [theoryReplay, replayTheoryAlt, theoryAnalysis.deviationPlyIndex, moves, selectedMistake]);
 
   const attemptUserMove = (from: string, to: string): boolean => {
     if (!canUserMove) return false;
@@ -1487,10 +1616,11 @@ export function PracticeAiView({
               )}
             </div>
 
-            {selectedMistake && (
+            {(selectedMistake || theoryReplay) && (
               <button
                 type="button"
                 onClick={() => {
+                  setTheoryReplay(null);
                   setSelectedMistakeId(null);
                   setViewPlyIndex(null);
                 }}
@@ -1508,8 +1638,78 @@ export function PracticeAiView({
             </div>
           )}
 
+          {/* Theoretical Line Replay Banner */}
+          {theoryReplay && replayTheoryAlt && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#5FB88A]/40 bg-[#5FB88A]/[0.09] px-3.5 py-2 text-[12px]">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1 rounded border border-[#5FB88A]/45 bg-[#5FB88A]/18 px-1.5 py-0.5 text-[11px] font-semibold text-[#A9DFC1]">
+                  <BookOpen className="h-3 w-3" aria-hidden="true" />
+                  Línea teórica
+                </span>
+                <span className="truncate font-medium text-[#ECEEF2]">
+                  {replayTheoryAlt.chapterLabel}
+                </span>
+                {theoryReplay.stepIndex < 0 ? (
+                  <span className="font-mono text-[11.5px] text-[#A9DFC1]">
+                    esperada: {replayTheoryAlt.san}
+                    {theoryAnalysis.deviationMoveLabel
+                      ? ` (jugaste ${theoryAnalysis.deviationMoveLabel})`
+                      : ''}
+                  </span>
+                ) : (
+                  <span className="font-mono text-[11.5px] text-[#D4D9E4]">
+                    {replayTheoryAlt.continuation[theoryReplay.stepIndex]?.moveNumber}
+                    {replayTheoryAlt.continuation[theoryReplay.stepIndex]?.turn === 'b'
+                      ? '... '
+                      : '. '}
+                    {replayTheoryAlt.continuation[theoryReplay.stepIndex]?.san}
+                    <span className="ml-1.5 text-[#7E8799]">
+                      ({theoryReplay.stepIndex + 1}/{replayTheoryAlt.continuation.length})
+                    </span>
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={theoryReplay.stepIndex < 0}
+                  onClick={() =>
+                    setTheoryReplay((prev) =>
+                      prev ? { ...prev, stepIndex: Math.max(-1, prev.stepIndex - 1) } : null
+                    )
+                  }
+                  aria-label="Jugada teórica anterior"
+                  className="rounded border border-white/[0.12] bg-[#161920] px-1.5 py-0.5 text-[#C8D0DF] hover:bg-[#222732] disabled:opacity-35"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={theoryReplay.stepIndex >= replayTheoryAlt.continuation.length - 1}
+                  onClick={() =>
+                    setTheoryReplay((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            stepIndex: Math.min(
+                              replayTheoryAlt.continuation.length - 1,
+                              prev.stepIndex + 1
+                            ),
+                          }
+                        : null
+                    )
+                  }
+                  aria-label="Jugada teórica siguiente"
+                  className="rounded border border-white/[0.12] bg-[#161920] px-1.5 py-0.5 text-[#C8D0DF] hover:bg-[#222732] disabled:opacity-35"
+                >
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Mistake comparison banner */}
-          {selectedMistake && (
+          {!theoryReplay && selectedMistake && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/[0.12] bg-[#181C24] px-3.5 py-2 text-[12px]">
               <div className="flex flex-wrap items-center gap-2">
                 <span
@@ -1611,13 +1811,21 @@ export function PracticeAiView({
             )}
           </div>
 
-          {/* Transport Bar */}
+          {/* Transport Bar (steps through theoretical replay when active, otherwise game moves) */}
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1">
               <button
                 type="button"
-                disabled={!gameActive || moves.length === 0 || currentEffectivePly < 0}
+                disabled={
+                  theoryReplay && replayTheoryAlt
+                    ? theoryReplay.stepIndex < 0
+                    : !gameActive || moves.length === 0 || currentEffectivePly < 0
+                }
                 onClick={() => {
+                  if (theoryReplay && replayTheoryAlt) {
+                    setTheoryReplay({ ...theoryReplay, stepIndex: -1 });
+                    return;
+                  }
                   setSelectedMistakeId(null);
                   setViewPlyIndex(-1);
                 }}
@@ -1628,8 +1836,19 @@ export function PracticeAiView({
               </button>
               <button
                 type="button"
-                disabled={!gameActive || moves.length === 0 || currentEffectivePly < 0}
+                disabled={
+                  theoryReplay && replayTheoryAlt
+                    ? theoryReplay.stepIndex < 0
+                    : !gameActive || moves.length === 0 || currentEffectivePly < 0
+                }
                 onClick={() => {
+                  if (theoryReplay && replayTheoryAlt) {
+                    setTheoryReplay({
+                      ...theoryReplay,
+                      stepIndex: Math.max(-1, theoryReplay.stepIndex - 1),
+                    });
+                    return;
+                  }
                   setSelectedMistakeId(null);
                   setViewPlyIndex(Math.max(-1, currentEffectivePly - 1));
                 }}
@@ -1641,11 +1860,23 @@ export function PracticeAiView({
               <button
                 type="button"
                 disabled={
-                  !gameActive ||
-                  moves.length === 0 ||
-                  currentEffectivePly >= moves.length - 1
+                  theoryReplay && replayTheoryAlt
+                    ? theoryReplay.stepIndex >= replayTheoryAlt.continuation.length - 1
+                    : !gameActive ||
+                      moves.length === 0 ||
+                      currentEffectivePly >= moves.length - 1
                 }
                 onClick={() => {
+                  if (theoryReplay && replayTheoryAlt) {
+                    setTheoryReplay({
+                      ...theoryReplay,
+                      stepIndex: Math.min(
+                        replayTheoryAlt.continuation.length - 1,
+                        theoryReplay.stepIndex + 1
+                      ),
+                    });
+                    return;
+                  }
                   setSelectedMistakeId(null);
                   const next = currentEffectivePly + 1;
                   setViewPlyIndex(next >= moves.length - 1 ? null : next);
@@ -1658,9 +1889,18 @@ export function PracticeAiView({
               <button
                 type="button"
                 disabled={
-                  !gameActive || moves.length === 0 || (viewPlyIndex === null && !selectedMistake)
+                  theoryReplay && replayTheoryAlt
+                    ? theoryReplay.stepIndex >= replayTheoryAlt.continuation.length - 1
+                    : !gameActive || moves.length === 0 || (viewPlyIndex === null && !selectedMistake)
                 }
                 onClick={() => {
+                  if (theoryReplay && replayTheoryAlt) {
+                    setTheoryReplay({
+                      ...theoryReplay,
+                      stepIndex: replayTheoryAlt.continuation.length - 1,
+                    });
+                    return;
+                  }
                   setSelectedMistakeId(null);
                   setViewPlyIndex(null);
                 }}
@@ -1711,37 +1951,57 @@ export function PracticeAiView({
                     {[row.white, row.black].map((m, idx) => {
                       if (!m) return <span key={idx} />;
                       const isActive =
+                        theoryReplay === null &&
                         selectedMistake === null &&
                         (viewPlyIndex === null
                           ? m.plyIndex === moves.length - 1
                           : m.plyIndex === viewPlyIndex);
                       const mistake = mistakeByPly.get(m.plyIndex);
+                      const isTheoryDeviation =
+                        showTheoryCard &&
+                        theoryAnalysis.status === 'user_deviated' &&
+                        theoryAnalysis.deviationPlyIndex === m.plyIndex;
                       return (
                         <button
                           key={m.plyIndex}
                           type="button"
+                          title={
+                            isTheoryDeviation && theoryAnalysis.primaryMove
+                              ? `Fuera de teoría · Esperada: ${theoryAnalysis.primaryMove.san}`
+                              : undefined
+                          }
                           onClick={() => {
+                            setTheoryReplay(null);
                             setSelectedMistakeId(null);
                             setViewPlyIndex(
                               m.plyIndex === moves.length - 1 ? null : m.plyIndex
                             );
                           }}
-                          className={`flex items-center justify-between rounded px-2 py-1 text-left transition-colors ${
+                          className={`flex items-center justify-between gap-1 rounded px-2 py-1 text-left transition-colors ${
                             isActive
                               ? 'bg-[#C9A462]/24 font-semibold text-[#F4EBD7]'
-                              : 'text-[#C8D0DF] hover:bg-white/[0.05]'
+                              : isTheoryDeviation
+                                ? 'border border-[#D98C5F]/45 bg-[#D98C5F]/14 text-[#F3B997] hover:bg-[#D98C5F]/22'
+                                : 'text-[#C8D0DF] hover:bg-white/[0.05]'
                           }`}
                         >
-                          <span>{m.san}</span>
-                          {mistake && (
-                            <span
-                              className={`ml-1 rounded px-1 text-[10px] font-semibold ${
-                                CLASSIFICATION_META[mistake.classification].badgeClass
-                              }`}
-                            >
-                              {CLASSIFICATION_META[mistake.classification].shortLabel}
-                            </span>
-                          )}
+                          <span className="truncate">{m.san}</span>
+                          <span className="flex shrink-0 items-center gap-0.5">
+                            {isTheoryDeviation && (
+                              <span className="rounded border border-[#D98C5F]/50 bg-[#D98C5F]/22 px-1 text-[9.5px] font-semibold uppercase tracking-wide text-[#F3B997]">
+                                Fuera
+                              </span>
+                            )}
+                            {mistake && (
+                              <span
+                                className={`rounded px-1 text-[10px] font-semibold ${
+                                  CLASSIFICATION_META[mistake.classification].badgeClass
+                                }`}
+                              >
+                                {CLASSIFICATION_META[mistake.classification].shortLabel}
+                              </span>
+                            )}
+                          </span>
                         </button>
                       );
                     })}
@@ -1856,9 +2116,217 @@ export function PracticeAiView({
             </div>
           )}
 
-          {!isAnalyzing && !analysis && !analysisError && (
+          {/* Repertoire Theory Deviation Review Card */}
+          {showTheoryCard && theoryAnalysis.status !== 'no_repertoire' && (
+            theoryAnalysis.status === 'user_deviated' && activeTheoryAlt ? (
+              <section className="space-y-2.5 rounded-md border border-[#C9A462]/40 bg-[#C9A462]/[0.07] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <span className="inline-flex items-center gap-1.5 rounded border border-[#D98C5F]/45 bg-[#D98C5F]/18 px-1.5 py-0.5 text-[10.5px] font-semibold text-[#F3B997]">
+                    <BookOpen className="h-3 w-3" aria-hidden="true" />
+                    Fuera de teoría
+                  </span>
+                  {theoryAnalysis.deviationMoveLabel && (
+                    <span className="font-mono text-[11px] font-semibold text-[#F29AA1]">
+                      en {theoryAnalysis.deviationMoveLabel}
+                    </span>
+                  )}
+                </div>
+
+                {/* Source Chapter / Variant */}
+                {(theoryAnalysis.chapterLabel || theoryAnalysis.sourceLabel) && (
+                  <p className="text-[11.5px] leading-snug text-[#C8D0DF]">
+                    {theoryAnalysis.sourceLabel && (
+                      <span className="font-semibold text-[#C9A462]">
+                        {theoryAnalysis.sourceLabel}
+                      </span>
+                    )}
+                    {theoryAnalysis.sourceLabel && theoryAnalysis.chapterLabel && (
+                      <span className="mx-1 text-[#6E7788]">·</span>
+                    )}
+                    <span>{theoryAnalysis.chapterLabel}</span>
+                    {theoryAnalysis.variantTitle &&
+                      theoryAnalysis.variantTitle !== theoryAnalysis.chapterLabel && (
+                        <span className="text-[#8F98AB]">
+                          {' '}— {theoryAnalysis.variantTitle}
+                        </span>
+                      )}
+                  </p>
+                )}
+
+                {/* Expected primary move + valid alternatives */}
+                <div className="space-y-1.5 rounded border border-white/[0.08] bg-[#111419] p-2.5">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2 text-[12px]">
+                    <span className="text-[#8F98AB]">Jugada esperada:</span>
+                    <span className="font-mono text-[13px] font-semibold text-[#8ED0AC]">
+                      {activeTheoryAlt.continuation[0]?.moveNumber}
+                      {activeTheoryAlt.continuation[0]?.turn === 'b' ? '... ' : '. '}
+                      {activeTheoryAlt.san}
+                      {activeTheoryAlt.isMainLine && (
+                        <span className="ml-1.5 font-sans text-[10px] font-medium text-[#A9DFC1]/80">
+                          (principal)
+                        </span>
+                      )}
+                    </span>
+                  </div>
+
+                  {theoryAnalysis.alternatives.length > 1 && (
+                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                      <span className="mr-0.5 text-[10.5px] text-[#7E8799]">Opciones:</span>
+                      {theoryAnalysis.alternatives.map((alt) => {
+                        const isSelected = activeTheoryAlt.uci === alt.uci;
+                        return (
+                          <button
+                            key={alt.uci}
+                            type="button"
+                            onClick={() => {
+                              setSelectedAltUci(alt.uci);
+                              if (theoryReplay) {
+                                setTheoryReplay({ altUci: alt.uci, stepIndex: -1 });
+                              }
+                            }}
+                            className={`rounded border px-1.5 py-0.5 font-mono text-[11px] transition-colors ${
+                              isSelected
+                                ? 'border-[#5FB88A]/55 bg-[#5FB88A]/18 font-semibold text-[#A9DFC1]'
+                                : 'border-white/[0.1] bg-[#181C24] text-[#9BA3B4] hover:border-white/[0.25] hover:text-[#ECEEF2]'
+                            }`}
+                          >
+                            {alt.san}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Continuation line (up to 8 plies) — clickable to jump on board */}
+                  {activeTheoryAlt.continuation.length > 0 && (
+                    <div className="border-t border-white/[0.06] pt-2">
+                      <p className="mb-1 text-[10.5px] text-[#7E8799]">
+                        Continuación recomendada:
+                      </p>
+                      <div className="flex flex-wrap gap-1 font-mono text-[11.5px]">
+                        {activeTheoryAlt.continuation.map((step) => {
+                          const isReplayingStep =
+                            theoryReplay?.altUci === activeTheoryAlt.uci &&
+                            theoryReplay.stepIndex === step.plyOffset;
+                          const label =
+                            step.turn === 'w'
+                              ? `${step.moveNumber}. ${step.san}`
+                              : step.plyOffset === 0
+                                ? `${step.moveNumber}... ${step.san}`
+                                : step.san;
+                          return (
+                            <button
+                              key={`${activeTheoryAlt.uci}-${step.plyOffset}`}
+                              type="button"
+                              onClick={() => {
+                                setSelectedMistakeId(null);
+                                setTheoryReplay({
+                                  altUci: activeTheoryAlt.uci,
+                                  stepIndex: step.plyOffset,
+                                });
+                              }}
+                              className={`rounded px-1.5 py-0.5 transition-colors ${
+                                isReplayingStep
+                                  ? 'bg-[#5FB88A]/28 font-semibold text-[#E8F6EE]'
+                                  : step.plyOffset === 0
+                                    ? 'bg-[#5FB88A]/12 text-[#A9DFC1] hover:bg-[#5FB88A]/22'
+                                    : 'text-[#C8D0DF] hover:bg-white/[0.07]'
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Book comment/note associated with the position or expected move */}
+                  {(activeTheoryAlt.comment ?? theoryAnalysis.comment) && (
+                    <p className="border-t border-white/[0.06] pt-2 text-[11.5px] leading-relaxed text-[#D8DEE9]">
+                      {activeTheoryAlt.comment ?? theoryAnalysis.comment}
+                    </p>
+                  )}
+                </div>
+
+                {/* Quick Study Actions */}
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedMistakeId(null);
+                      setTheoryReplay({
+                        altUci: activeTheoryAlt.uci,
+                        stepIndex: -1,
+                      });
+                    }}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#5FB88A]/45 bg-[#5FB88A]/15 px-2.5 py-1.5 text-[11.5px] font-medium text-[#BFE5CE] transition-colors hover:bg-[#5FB88A]/25"
+                  >
+                    <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                    Reproducir línea
+                  </button>
+                  {onOpenInStudy && theoryAnalysis.targetLine && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenInStudy(
+                          activeTheoryAlt.line ?? theoryAnalysis.targetLine!,
+                          activeTheoryAlt.node.parentId
+                            ? (activeTheoryIndex.nodeById.get(activeTheoryAlt.node.parentId) ??
+                                theoryAnalysis.targetNode)
+                            : theoryAnalysis.targetNode
+                        )
+                      }
+                      className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#C9A462]/45 bg-[#C9A462]/14 px-2.5 py-1.5 text-[11.5px] font-medium text-[#F4EBD7] transition-colors hover:bg-[#C9A462]/24"
+                    >
+                      <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                      Abrir en Estudio
+                    </button>
+                  )}
+                </div>
+              </section>
+            ) : (
+              <section className="flex flex-col gap-2 rounded-md border border-[#5FB88A]/35 bg-[#5FB88A]/[0.08] p-3 text-[12px] text-[#BFE5CE]">
+                <div className="flex items-start gap-2">
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#8ED0AC]" aria-hidden="true" />
+                  <div className="space-y-0.5">
+                    <p className="font-semibold text-[#E8F6EE]">
+                      {theoryAnalysis.lastInTheoryMoveNumber
+                        ? `Mantuviste la teoría hasta la jugada ${theoryAnalysis.lastInTheoryMoveNumber}`
+                        : 'La posición inicial está fuera de tu repertorio actual'}
+                    </p>
+                    <p className="text-[11.5px] text-[#BFE5CE]/85">
+                      {theoryAnalysis.status === 'end_of_line'
+                        ? 'Llegaste al final de la variante guardada.'
+                        : theoryAnalysis.status === 'opponent_deviated' &&
+                            theoryAnalysis.lastInTheoryMoveNumber
+                          ? 'La IA salió del repertorio después de esa jugada.'
+                          : theoryAnalysis.lastInTheoryMoveNumber
+                            ? 'Toda la partida permaneció dentro de tu repertorio.'
+                            : 'Puedes cambiar el ámbito del repertorio en el panel izquierdo.'}
+                      {theoryAnalysis.chapterLabel ? ` · ${theoryAnalysis.chapterLabel}` : ''}
+                    </p>
+                  </div>
+                </div>
+                {onOpenInStudy && theoryAnalysis.targetLine && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenInStudy(theoryAnalysis.targetLine!, theoryAnalysis.targetNode)
+                    }
+                    className="inline-flex w-fit items-center gap-1.5 rounded border border-[#5FB88A]/40 bg-[#5FB88A]/12 px-2.5 py-1 text-[11px] font-medium text-[#D8F0E2] hover:bg-[#5FB88A]/22"
+                  >
+                    <BookOpen className="h-3 w-3" aria-hidden="true" />
+                    Abrir en Estudio
+                  </button>
+                )}
+              </section>
+            )
+          )}
+
+          {!isAnalyzing && !analysis && !analysisError && !showTheoryCard && (
             <p className="text-[12.5px] leading-relaxed text-[#7E8799]">
-              Al terminar la partida (o al pulsar <strong className="font-medium text-[#B8C0CF]">Analizar partida</strong>), Stockfish revisará tus jugadas para detectar imprecisiones, errores y errores graves.
+              Al terminar la partida (o al pulsar <strong className="font-medium text-[#B8C0CF]">Analizar partida</strong>), se detectará si saliste de la teoría y Stockfish revisará tus jugadas.
             </p>
           )}
 
@@ -1907,7 +2375,10 @@ export function PracticeAiView({
                         <button
                           key={mistake.id}
                           type="button"
-                          onClick={() => setSelectedMistakeId(mistake.id)}
+                          onClick={() => {
+                            setTheoryReplay(null);
+                            setSelectedMistakeId(mistake.id);
+                          }}
                           className={`flex w-full flex-col gap-1 rounded-md border px-3 py-2 text-left transition-colors ${
                             active
                               ? 'border-[#C9A462]/70 bg-[#C9A462]/14'

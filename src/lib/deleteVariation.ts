@@ -168,7 +168,8 @@ export function collectRemainingFenBefores(rootNodes: VariationNode[]): Set<stri
 export function getOrphanedSm2KeysForLine(
   sm2Records: Record<string, Sm2Record>,
   lineId: string,
-  updatedLine: ImportedLine
+  updatedLine: ImportedLine,
+  otherRemainingLines?: ImportedLine[]
 ): string[] {
   const orphaned: string[] = [];
   const lineIsEmpty = updatedLine.rootNodes.length === 0;
@@ -176,16 +177,43 @@ export function getOrphanedSm2KeysForLine(
     ? new Set<string>()
     : collectRemainingFenBefores(updatedLine.rootNodes);
 
+  let otherFens: Set<string> | null = null;
+  const getOtherFens = (): Set<string> => {
+    if (otherFens) return otherFens;
+    otherFens = new Set<string>();
+    if (otherRemainingLines) {
+      for (const other of otherRemainingLines) {
+        if (other.id === lineId || other.rootNodes.length === 0) continue;
+        for (const f of collectRemainingFenBefores(other.rootNodes)) {
+          otherFens.add(f);
+        }
+      }
+    }
+    return otherFens;
+  };
+
   for (const rec of Object.values(sm2Records)) {
-    if (rec.lineId !== lineId) continue;
-    if (lineIsEmpty) {
+    const belongsToLine =
+      rec.lineId === lineId || Boolean(rec.lineIds?.includes(lineId));
+    if (!belongsToLine) continue;
+
+    if (rec.kind === 'position') {
+      const hasOtherLineRef = (rec.lineIds ?? []).some((id) => id !== lineId);
+      // If we don't have full remaining lines context and the card is explicitly shared, keep it safe
+      if (!otherRemainingLines && hasOtherLineRef) continue;
+      if (!rec.normalizedFen) {
+        if (lineIsEmpty && !hasOtherLineRef) orphaned.push(rec.key);
+        continue;
+      }
+      const norm = normalizeFen(rec.normalizedFen);
+      if (remainingFens.has(norm)) continue;
+      if (otherRemainingLines && getOtherFens().has(norm)) continue;
       orphaned.push(rec.key);
       continue;
     }
-    if (rec.kind === 'position') {
-      if (!rec.normalizedFen || !remainingFens.has(normalizeFen(rec.normalizedFen))) {
-        orphaned.push(rec.key);
-      }
+
+    if (lineIsEmpty && rec.lineId === lineId) {
+      orphaned.push(rec.key);
     }
   }
   return orphaned;
@@ -418,7 +446,12 @@ export function deleteVariationFromDatabaseLines(
     if (singleRes.changed) {
       anyChanged = true;
       nextDbLines = dbLines.map((l, i) => (i === idx ? singleRes.line : l));
-      for (const key of getOrphanedSm2KeysForLine(sm2Records, rawLine.id, singleRes.line)) {
+      for (const key of getOrphanedSm2KeysForLine(
+        sm2Records,
+        rawLine.id,
+        singleRes.line,
+        nextDbLines
+      )) {
         orphanedKeySet.add(key);
       }
     }
@@ -430,13 +463,20 @@ export function deleteVariationFromDatabaseLines(
       if (pruned.changed) {
         anyChanged = true;
         updates.set(idx, pruned.line);
-        for (const key of getOrphanedSm2KeysForLine(sm2Records, rawLine.id, pruned.line)) {
-          orphanedKeySet.add(key);
-        }
       }
     }
     if (anyChanged) {
       nextDbLines = dbLines.map((l, i) => updates.get(i) ?? l);
+      for (const [idx, updatedLine] of updates.entries()) {
+        for (const key of getOrphanedSm2KeysForLine(
+          sm2Records,
+          dbLines[idx].id,
+          updatedLine,
+          nextDbLines
+        )) {
+          orphanedKeySet.add(key);
+        }
+      }
     }
   }
 

@@ -6,6 +6,7 @@ import type {
   BookProcessingMeta,
   BookSource,
   ChapterRecord,
+  ChapterWaveState,
   CommentFontSizeId,
   ContinuationGroup,
   DatabaseState,
@@ -301,6 +302,19 @@ export default function App() {
     }));
     void saveSm2RecordAsync(record);
   }, []);
+
+  const handleUpdateChapterWaveState = useCallback(
+    (chapterKey: string, state: ChapterWaveState) => {
+      setDb((prev) => ({
+        ...prev,
+        chapterTrainingStates: {
+          ...(prev.chapterTrainingStates ?? {}),
+          [chapterKey]: state,
+        },
+      }));
+    },
+    []
+  );
 
   const handleChangeBoardTheme = useCallback((theme: BoardThemeId) => {
     setDb((prev) => ({
@@ -1019,16 +1033,32 @@ export default function App() {
       };
     });
 
-    const sm2KeysToDelete = Object.values(sm2Records)
-      .filter((r) => matchedIds.has(r.lineId))
-      .map((r) => r.key);
-    if (sm2KeysToDelete.length > 0) {
+    const sm2KeysToDelete: string[] = [];
+    const sm2RecordsToUpdate: Sm2Record[] = [];
+    for (const r of Object.values(sm2Records)) {
+      const allIds = r.lineIds && r.lineIds.length > 0 ? r.lineIds : [r.lineId];
+      const hitsDeleted = allIds.some((id) => matchedIds.has(id));
+      if (!hitsDeleted) continue;
+      const survivingIds = allIds.filter((id) => !matchedIds.has(id));
+      if (survivingIds.length === 0) {
+        sm2KeysToDelete.push(r.key);
+      } else {
+        sm2RecordsToUpdate.push({
+          ...r,
+          lineId: survivingIds[0],
+          lineIds: survivingIds,
+        });
+      }
+    }
+    if (sm2KeysToDelete.length > 0 || sm2RecordsToUpdate.length > 0) {
       setSm2Records((prev) => {
         const next = { ...prev };
         for (const k of sm2KeysToDelete) delete next[k];
+        for (const r of sm2RecordsToUpdate) next[r.key] = r;
         return next;
       });
-      void deleteSm2RecordsByKeysAsync(sm2KeysToDelete);
+      if (sm2KeysToDelete.length > 0) void deleteSm2RecordsByKeysAsync(sm2KeysToDelete);
+      if (sm2RecordsToUpdate.length > 0) void saveSm2RecordsBulkAsync(sm2RecordsToUpdate);
     }
 
     if (activeLineWasDeleted) {
@@ -1700,6 +1730,7 @@ export default function App() {
           lines={db.lines}
           trainingProgress={db.trainingProgress ?? {}}
           sm2Records={sm2Records}
+          chapterTrainingStates={db.chapterTrainingStates ?? {}}
           myGames={myGames}
           repertoireIndex={fullRepertoireIndex}
           lineMeta={db.lineMeta ?? {}}
@@ -1707,8 +1738,10 @@ export default function App() {
           launchTarget={trainLaunchTarget}
           onClearLaunchTarget={() => setTrainLaunchTarget(null)}
           onUpdateLineStudyMeta={handleUpdateLineStudyMeta}
+          onUpdateChapterWaveState={handleUpdateChapterWaveState}
           onRecordProgress={handleRecordTrainingProgress}
           onSaveSm2Record={handleSaveSm2Record}
+          onOpenInStudy={(line, node) => handleOpenSearchResult(line, node)}
           onGoToLibrary={() => setActiveView('library')}
         />
       )}
@@ -1721,6 +1754,7 @@ export default function App() {
           chapters={db.chapters ?? []}
           lines={db.lines}
           repertoireIndex={fullRepertoireIndex}
+          onOpenInStudy={(line, node) => handleOpenSearchResult(line, node)}
         />
       )}
 

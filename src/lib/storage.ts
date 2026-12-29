@@ -1,6 +1,7 @@
 import type {
   BookSource,
   ChapterRecord,
+  ChapterWaveState,
   DatabaseState,
   ImportedLine,
   MyGameRecord,
@@ -10,6 +11,7 @@ import type {
   VariationNode,
 } from '../types/database';
 import { DEFAULT_SOURCES, createInitialDatabaseState } from '../data/demoPgn';
+import { deduplicateSm2Records, mergeTwoSm2Records } from './sm2';
 
 const LEGACY_STORAGE_KEY = 'english_opening_database_v1';
 const LEGACY_MY_GAMES_KEY = 'english_opening_my_games_v1';
@@ -46,6 +48,7 @@ export interface BackupEnvelope {
   lineMeta?: DatabaseState['lineMeta'];
   outlineSheets?: DatabaseState['outlineSheets'];
   sm2Records?: Record<string, Sm2Record>;
+  chapterTrainingStates?: Record<string, ChapterWaveState>;
   preferences?: DatabaseState['preferences'];
   lastOpened?: DatabaseState['lastOpened'];
   myGames?: MyGameRecord[];
@@ -171,6 +174,7 @@ function normalizeDatabaseState(raw: unknown): DatabaseState | null {
         ? (candidate.lineMeta as DatabaseState['lineMeta'])
         : {},
     outlineSheets: normalizeOutlineSheetsMap(candidate.outlineSheets),
+    chapterTrainingStates: normalizeChapterWaveStatesMap(candidate.chapterTrainingStates),
     preferences:
       candidate.preferences && typeof candidate.preferences === 'object'
         ? (candidate.preferences as DatabaseState['preferences'])
@@ -227,6 +231,18 @@ function normalizeOutlineSheetsMap(raw: unknown): Record<string, OutlineSheet> {
       updatedAt,
       model: typeof item.model === 'string' ? item.model : undefined,
     };
+  }
+  return result;
+}
+
+function normalizeChapterWaveStatesMap(raw: unknown): Record<string, ChapterWaveState> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const result: Record<string, ChapterWaveState> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (!key) continue;
+    if (val === 'active' || val === 'maintenance' || val === 'paused') {
+      result[key] = val;
+    }
   }
   return result;
 }
@@ -309,6 +325,7 @@ function buildSerializableState(state: DatabaseState, stripHeavyImages: boolean)
     trainingProgress: state.trainingProgress ?? {},
     lineMeta: state.lineMeta ?? {},
     outlineSheets: state.outlineSheets ?? {},
+    chapterTrainingStates: state.chapterTrainingStates ?? {},
     preferences: state.preferences,
     lastOpened: state.lastOpened,
     chapters: (state.chapters ?? []).map((ch) => ({
@@ -478,7 +495,8 @@ export function parseBackupWithMyGames(rawText: string): {
 function normalizeSm2RecordsMap(raw: unknown): Record<string, Sm2Record> {
   if (!raw || typeof raw !== 'object') return {};
   const entries: unknown[] = Array.isArray(raw) ? raw : Object.values(raw as Record<string, unknown>);
-  const out: Record<string, Sm2Record> = {};
+  const rawMap: Record<string, Sm2Record> = {};
+  let seq = 0;
   for (const item of entries) {
     if (!item || typeof item !== 'object') continue;
     const rec = item as Partial<Sm2Record>;
@@ -491,18 +509,28 @@ function normalizeSm2RecordsMap(raw: unknown): Record<string, Sm2Record> {
       continue;
     }
     const side: 'w' | 'b' = rec.side === 'b' ? 'b' : 'w';
-    const kind: 'line' | 'position' = rec.kind === 'position' ? 'position' : 'line';
+    const kind: 'line' | 'position' = rec.kind === 'position' || rec.key.startsWith('pos:') ? 'position' : 'line';
     const lastResult: Sm2Record['lastResult'] =
       rec.lastResult === 'fail' || rec.lastResult === 'hint' ? rec.lastResult : 'pass';
     const nowIso = new Date().toISOString();
-    out[rec.key] = {
+    const lineIds = Array.isArray(rec.lineIds)
+      ? rec.lineIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : undefined;
+    const chapterLabels = Array.isArray(rec.chapterLabels)
+      ? rec.chapterLabels.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : undefined;
+    const tempKey = rawMap[rec.key] ? `${rec.key}__dup_${seq++}` : rec.key;
+    rawMap[tempKey] = {
       key: rec.key,
       kind,
       lineId: rec.lineId,
+      ...(lineIds && lineIds.length > 0 ? { lineIds } : {}),
+      ...(chapterLabels && chapterLabels.length > 0 ? { chapterLabels } : {}),
       normalizedFen: typeof rec.normalizedFen === 'string' && rec.normalizedFen.trim()
         ? rec.normalizedFen.trim()
         : undefined,
       side,
+      ...(typeof rec.minPly === 'number' && Number.isFinite(rec.minPly) ? { minPly: rec.minPly } : {}),
       interval: typeof rec.interval === 'number' && Number.isFinite(rec.interval) ? Math.max(0, rec.interval) : 0,
       repetitions:
         typeof rec.repetitions === 'number' && Number.isFinite(rec.repetitions)
@@ -517,34 +545,50 @@ function normalizeSm2RecordsMap(raw: unknown): Record<string, Sm2Record> {
         typeof rec.failCount === 'number' && Number.isFinite(rec.failCount)
           ? Math.max(0, Math.floor(rec.failCount))
           : 0,
+      consecutiveLapses:
+        typeof rec.consecutiveLapses === 'number' && Number.isFinite(rec.consecutiveLapses)
+          ? Math.max(0, Math.floor(rec.consecutiveLapses))
+          : 0,
+      ...(typeof rec.lastFailedAt === 'string' && rec.lastFailedAt.trim()
+        ? { lastFailedAt: rec.lastFailedAt.trim() }
+        : {}),
+      isCritical: Boolean(rec.isCritical),
+      suspended: Boolean(rec.suspended),
       lastResult,
       updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : nowIso,
     };
   }
-  return out;
+  return deduplicateSm2Records(rawMap).records;
 }
 
 export function mergeSm2Records(
   current: Record<string, Sm2Record>,
   incoming: Record<string, Sm2Record>
 ): { merged: Record<string, Sm2Record>; added: number; updated: number } {
-  const merged: Record<string, Sm2Record> = { ...current };
+  const baseDedup = deduplicateSm2Records(current).records;
+  const incDedup = deduplicateSm2Records(incoming).records;
+  const merged: Record<string, Sm2Record> = { ...baseDedup };
   let added = 0;
   let updated = 0;
-  for (const [key, inc] of Object.entries(incoming)) {
+  for (const [key, inc] of Object.entries(incDedup)) {
     const curr = merged[key];
     if (!curr) {
       merged[key] = inc;
       added++;
       continue;
     }
-    const currTime = Date.parse(curr.updatedAt || '') || 0;
-    const incTime = Date.parse(inc.updatedAt || '') || 0;
-    if (incTime > currTime) {
-      merged[key] = {
-        ...inc,
-        failCount: Math.max(curr.failCount, inc.failCount),
-      };
+    const next = mergeTwoSm2Records(curr, inc);
+    if (
+      next.updatedAt !== curr.updatedAt ||
+      next.repetitions !== curr.repetitions ||
+      next.failCount !== curr.failCount ||
+      (next.consecutiveLapses ?? 0) !== (curr.consecutiveLapses ?? 0) ||
+      Boolean(next.isCritical) !== Boolean(curr.isCritical) ||
+      Boolean(next.suspended) !== Boolean(curr.suspended) ||
+      (next.lineIds?.length ?? 0) !== (curr.lineIds?.length ?? 0) ||
+      (next.chapterLabels?.length ?? 0) !== (curr.chapterLabels?.length ?? 0)
+    ) {
+      merged[key] = next;
       updated++;
     }
   }
@@ -555,7 +599,17 @@ function loadSm2LocalFallback(): Record<string, Sm2Record> {
   try {
     const raw = localStorage.getItem(LEGACY_SM2_KEY);
     if (!raw) return {};
-    return normalizeSm2RecordsMap(JSON.parse(raw));
+    const parsed = JSON.parse(raw);
+    const normalized = normalizeSm2RecordsMap(parsed);
+    // If legacy localStorage contained un-migrated keys, persist deduplicated form immediately
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const oldKeys = Object.keys(parsed as Record<string, unknown>);
+      const newKeys = Object.keys(normalized);
+      const changed =
+        oldKeys.length !== newKeys.length || oldKeys.some((k) => !(k in normalized));
+      if (changed) saveSm2LocalFallback(normalized);
+    }
+    return normalized;
   } catch {
     return {};
   }
@@ -573,15 +627,39 @@ export async function loadSm2RecordsAsync(): Promise<Record<string, Sm2Record>> 
   if (isIndexedDbAvailable()) {
     try {
       const db = await openDatabase();
-      const rows = await new Promise<Record<string, Sm2Record>>((resolve, reject) => {
+      const rawItems = await new Promise<Sm2Record[]>((resolve, reject) => {
         const tx = db.transaction(IDB_SM2_STORE, 'readonly');
         const store = tx.objectStore(IDB_SM2_STORE);
         const req = store.getAll();
-        req.onsuccess = () => resolve(normalizeSm2RecordsMap(req.result));
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? (req.result as Sm2Record[]) : []);
         req.onerror = () => reject(req.error ?? new Error('Error al leer registros SM-2.'));
         tx.oncomplete = () => db.close();
       });
-      return rows;
+
+      const rawMap: Record<string, Sm2Record> = {};
+      let dupSeq = 0;
+      for (const item of rawItems) {
+        if (!item || typeof item !== 'object' || typeof item.key !== 'string') continue;
+        const mapKey = rawMap[item.key] ? `${item.key}__dup_${dupSeq++}` : item.key;
+        rawMap[mapKey] = item;
+      }
+      const { records: deduped, obsoleteKeys, changedKeys, mergedCount } =
+        deduplicateSm2Records(rawMap);
+
+      // Persist automatic one-time migration in IndexedDB when legacy keys or duplicates exist
+      if (obsoleteKeys.length > 0 || changedKeys.length > 0 || mergedCount > 0) {
+        try {
+          const toSave = changedKeys
+            .map((k) => deduped[k])
+            .filter((r): r is Sm2Record => Boolean(r));
+          if (toSave.length > 0) await saveSm2RecordsBulkAsync(toSave);
+          if (obsoleteKeys.length > 0) await deleteSm2RecordsByKeysAsync(obsoleteKeys);
+        } catch {
+          // Non-fatal: in-memory state is already deduplicated
+        }
+      }
+
+      return normalizeSm2RecordsMap(deduped);
     } catch {
       // Fallback below
     }
@@ -994,6 +1072,10 @@ export function mergeDatabaseBackup(
       trainingProgress: nextTrainingProgress,
       lineMeta: nextLineMeta,
       outlineSheets: nextOutlineSheets,
+      chapterTrainingStates: {
+        ...(incoming.chapterTrainingStates ?? {}),
+        ...(current.chapterTrainingStates ?? {}),
+      },
       preferences: current.preferences ?? incoming.preferences,
       lastOpened: current.lastOpened ?? incoming.lastOpened,
     },
@@ -1025,6 +1107,7 @@ export function exportDatabaseAsJson(
     trainingProgress: state.trainingProgress ?? {},
     lineMeta: state.lineMeta ?? {},
     outlineSheets: state.outlineSheets ?? {},
+    chapterTrainingStates: state.chapterTrainingStates ?? {},
     sm2Records,
     preferences: state.preferences,
     lastOpened: state.lastOpened,

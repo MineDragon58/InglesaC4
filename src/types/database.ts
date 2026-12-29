@@ -184,17 +184,26 @@ export type Sm2Result = 'fail' | 'hint' | 'pass';
 
 export type Sm2Grade = 'again' | 'hard' | 'good' | 'easy';
 
+export type ChapterWaveState = 'active' | 'maintenance' | 'paused';
+
 export interface Sm2Record {
-  key: string;
+  key: string; // Unique key: 4-field normalized FEN for position cards
   kind: 'line' | 'position';
-  lineId: string;
-  normalizedFen?: string;
+  lineId: string; // Primary line ID (kept for backwards compatibility)
+  lineIds?: string[]; // All line IDs where this position appears
+  chapterLabels?: string[]; // All chapter labels where this position appears
+  normalizedFen?: string; // 4-field normalized FEN (piece placement, turn, castling, en passant)
   side: 'w' | 'b';
+  minPly?: number; // Shallowest ply (1-indexed) reaching this position
   interval: number; // days until next review
   repetitions: number; // consecutive successful reviews
   easeFactor: number; // starts at 2.5, min 1.3
   nextReview: string; // ISO date string
   failCount: number;
+  consecutiveLapses?: number; // consecutive 'again' lapses (resets on good/easy)
+  lastFailedAt?: string; // ISO date string of most recent lapse
+  isCritical?: boolean; // auto-flagged at >= 4 consecutive lapses
+  suspended?: boolean; // excluded permanently from SM-2 queue ("Ya la sé")
   lastResult: Sm2Result;
   updatedAt: string;
 }
@@ -289,6 +298,7 @@ export interface DatabaseState {
   lineMeta?: Record<string, LineStudyMeta>;
   outlineSheets?: Record<string, OutlineSheet>;
   sm2Records?: Record<string, Sm2Record>;
+  chapterTrainingStates?: Record<string, ChapterWaveState>;
   preferences?: StudyPreferences;
   lastOpened?: LastOpenedState;
 }

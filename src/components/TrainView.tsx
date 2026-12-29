@@ -3,6 +3,9 @@ import { Chess, type Square } from 'chess.js';
 import { Chessboard, type PieceDropHandlerArgs, type SquareHandlerArgs } from 'react-chessboard';
 import {
   AlertCircle,
+  AlertTriangle,
+  Ban,
+  BookOpen,
   CalendarClock,
   Check,
   CheckCircle2,
@@ -20,6 +23,7 @@ import type {
   BoardThemeId,
   BookSource,
   ChapterRecord,
+  ChapterWaveState,
   ImportedLine,
   LineStudyMeta,
   MasteryStatus,
@@ -35,15 +39,21 @@ import { getNodeVariations } from '../lib/chapterTreeMerger';
 import { findNodePathInLine } from '../lib/pgnParser';
 import { buildSearchIndex } from '../lib/searchIndex';
 import {
+  DEFAULT_MAX_TRAINING_MOVES,
+  DEFAULT_NEW_PER_DAY,
+  DEFAULT_REVIEWS_PER_DAY,
   applySm2Grade,
+  buildSm2PositionCards,
   buildWeakPointsList,
   computeAutomaticSm2Grade,
   createInitialSm2Record,
   formatDueShortBadge,
   formatNextReviewLabel,
-  isSm2DueToday,
-  makeLineSm2Key,
+  getLocalDateKey,
+  getMovePly,
   makePositionSm2Key,
+  type Sm2DailyUsage,
+  type Sm2PositionCardItem,
   type WeakPointItem,
 } from '../lib/sm2';
 import {
@@ -66,6 +76,7 @@ interface TrainViewProps {
   lines: ImportedLine[];
   trainingProgress: Record<string, TrainingProgressEntry>;
   sm2Records: Record<string, Sm2Record>;
+  chapterTrainingStates?: Record<string, ChapterWaveState>;
   myGames: MyGameRecord[];
   repertoireIndex: DatabaseIndex;
   lineMeta?: Record<string, LineStudyMeta>;
@@ -73,6 +84,7 @@ interface TrainViewProps {
   launchTarget: TrainLaunchTarget | null;
   onClearLaunchTarget: () => void;
   onUpdateLineStudyMeta?: (lineId: string, patch: Partial<LineStudyMeta>) => void;
+  onUpdateChapterWaveState?: (chapterKey: string, state: ChapterWaveState) => void;
   onRecordProgress: (entry: {
     lineId: string;
     side: 'w' | 'b';
@@ -80,10 +92,12 @@ interface TrainViewProps {
     practicedAt: string;
   }) => void;
   onSaveSm2Record: (record: Sm2Record) => void;
+  onOpenInStudy?: (line: ImportedLine, targetNode: VariationNode | null) => void;
   onGoToLibrary: () => void;
 }
 
 type TrainPracticeMode = 'normal' | 'sm2' | 'weak';
+type TrainSm2SessionMode = 'full_line' | 'position';
 
 type FeedbackKind = 'correct' | 'subvariation' | 'wrong' | 'hint' | 'revealed' | 'opponent' | 'start';
 
@@ -99,7 +113,179 @@ interface PendingPromotion {
   to: string;
 }
 
+interface EvaluatedPositionEntry {
+  normFen: string;
+  grade: Sm2Grade;
+  movePly: number;
+  san: string;
+  lineId: string;
+  hadWrongAttempt: boolean;
+  hadHint: boolean;
+}
+
 const MAX_BRANCHES_PER_LINE = 1000;
+const TRAIN_MAX_MOVES_STORAGE_KEY = 'english_opening_train_max_moves_v1';
+const TRAIN_DAILY_CAPS_STORAGE_KEY = 'english_opening_train_daily_caps_v1';
+const TRAIN_DAILY_USAGE_STORAGE_KEY = 'english_opening_train_daily_usage_v1';
+const TRAIN_SM2_SESSION_MODE_KEY = 'english_opening_train_sm2_session_mode_v1';
+
+const MAX_MOVES_OPTIONS: Array<{ value: number; label: string }> = [
+  { value: 10, label: '10 jugadas (20 plies)' },
+  { value: 12, label: '12 jugadas (24 plies)' },
+  { value: 15, label: '15 jugadas (30 plies) · por defecto' },
+  { value: 20, label: '20 jugadas (40 plies)' },
+  { value: 25, label: '25 jugadas (50 plies)' },
+  { value: 0, label: 'Sin límite de profundidad' },
+];
+
+const WAVE_STATE_OPTIONS: Array<{ id: ChapterWaveState; label: string; activeCls: string }> = [
+  {
+    id: 'active',
+    label: 'Activo',
+    activeCls: 'border-[#5FB88A]/50 bg-[#5FB88A]/18 text-[#A9DFC1]',
+  },
+  {
+    id: 'maintenance',
+    label: 'Manten.',
+    activeCls: 'border-[#C9A462]/55 bg-[#C9A462]/18 text-[#F4EBD7]',
+  },
+  {
+    id: 'paused',
+    label: 'Pausa',
+    activeCls: 'border-white/[0.22] bg-white/[0.1] text-[#C8D0DF]',
+  },
+];
+
+function loadSavedMaxTrainingMoves(): number {
+  try {
+    const raw = window.localStorage.getItem(TRAIN_MAX_MOVES_STORAGE_KEY);
+    if (raw === null) return DEFAULT_MAX_TRAINING_MOVES;
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_MAX_TRAINING_MOVES;
+}
+
+function loadSavedDailyCaps(): { newPerDay: number; reviewsPerDay: number } {
+  try {
+    const raw = window.localStorage.getItem(TRAIN_DAILY_CAPS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { newPerDay?: unknown; reviewsPerDay?: unknown };
+      const newPerDay =
+        typeof parsed.newPerDay === 'number' && Number.isFinite(parsed.newPerDay)
+          ? Math.max(0, Math.min(20, Math.round(parsed.newPerDay)))
+          : DEFAULT_NEW_PER_DAY;
+      const reviewsPerDay =
+        typeof parsed.reviewsPerDay === 'number' && Number.isFinite(parsed.reviewsPerDay)
+          ? Math.max(5, Math.min(100, Math.round(parsed.reviewsPerDay)))
+          : DEFAULT_REVIEWS_PER_DAY;
+      return { newPerDay, reviewsPerDay };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { newPerDay: DEFAULT_NEW_PER_DAY, reviewsPerDay: DEFAULT_REVIEWS_PER_DAY };
+}
+
+function loadTodayUsage(): Sm2DailyUsage {
+  const today = getLocalDateKey();
+  try {
+    const raw = window.localStorage.getItem(TRAIN_DAILY_USAGE_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<Sm2DailyUsage>;
+      if (parsed.date === today) {
+        return {
+          date: today,
+          newDone: typeof parsed.newDone === 'number' ? Math.max(0, Math.floor(parsed.newDone)) : 0,
+          reviewsDone:
+            typeof parsed.reviewsDone === 'number' ? Math.max(0, Math.floor(parsed.reviewsDone)) : 0,
+        };
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { date: today, newDone: 0, reviewsDone: 0 };
+}
+
+function loadSavedSm2SessionMode(): TrainSm2SessionMode {
+  try {
+    const raw = window.localStorage.getItem(TRAIN_SM2_SESSION_MODE_KEY);
+    if (raw === 'position' || raw === 'full_line') return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return 'full_line';
+}
+
+function findNodePathByFenAfter(
+  line: ImportedLine,
+  targetNormFen: string
+): VariationNode[] | null {
+  const queue: Array<{ node: VariationNode; path: VariationNode[] }> = line.rootNodes.map(
+    (node) => ({ node, path: [node] })
+  );
+  let cursor = 0;
+  while (cursor < queue.length) {
+    const { node, path } = queue[cursor++];
+    if (normalizeFen(node.fullFenAfter) === targetNormFen) {
+      return path;
+    }
+    for (const child of getNextChildren(node)) {
+      queue.push({ node: child, path: [...path, child] });
+    }
+  }
+  return null;
+}
+
+/**
+ * Reconstructs the complete branch from move 1 (line start) passing through `startNode`
+ * (the node immediately before the target SM-2 card's move) and continuing to the end of
+ * the variation, capped at `maxPly` (default 30 plies = 15 full moves).
+ */
+export function buildFullLineBranchForCard(
+  line: ImportedLine,
+  startNode: VariationNode | null,
+  maxPly: number | null,
+  expectedSans?: string[]
+): { branchNodes: VariationNode[]; targetMoveIndex: number } {
+  let prefix: VariationNode[] = [];
+  if (startNode) {
+    const byId = findNodePathInLine(line, startNode.id);
+    if (byId && byId.length > 0) {
+      prefix = byId;
+    } else if (startNode.fullFenAfter) {
+      const byFen = findNodePathByFenAfter(line, normalizeFen(startNode.fullFenAfter));
+      if (byFen && byFen.length > 0) {
+        prefix = byFen;
+      }
+    }
+  }
+
+  const branchNodes: VariationNode[] = [...prefix];
+  const targetMoveIndex = prefix.length;
+
+  let nextCandidates: VariationNode[] =
+    prefix.length > 0 ? getNextChildren(prefix[prefix.length - 1]) : line.rootNodes;
+
+  // At the exact target move, prefer a child matching expectedSans if provided
+  let curr: VariationNode | undefined;
+  if (expectedSans && expectedSans.length > 0 && nextCandidates.length > 1) {
+    curr = nextCandidates.find((c) => expectedSans.includes(c.san)) ?? nextCandidates[0];
+  } else {
+    curr = nextCandidates[0];
+  }
+
+  while (curr) {
+    if (maxPly !== null && getMovePly(curr) > maxPly) break;
+    branchNodes.push(curr);
+    curr = curr.children[0];
+  }
+
+  return { branchNodes, targetMoveIndex };
+}
 
 interface VariationBranch {
   key: string;
@@ -261,6 +447,7 @@ export function TrainView({
   lines,
   trainingProgress,
   sm2Records,
+  chapterTrainingStates = {},
   myGames,
   repertoireIndex,
   lineMeta = {},
@@ -268,8 +455,10 @@ export function TrainView({
   launchTarget,
   onClearLaunchTarget,
   onUpdateLineStudyMeta,
+  onUpdateChapterWaveState,
   onRecordProgress,
   onSaveSm2Record,
+  onOpenInStudy,
   onGoToLibrary,
 }: TrainViewProps) {
   const themeConfig = BOARD_THEMES[boardTheme] ?? BOARD_THEMES.slate;
@@ -298,6 +487,46 @@ export function TrainView({
   const [selectedLineIds, setSelectedLineIds] = useState<Set<string>>(() => new Set());
   const [playerSide, setPlayerSide] = useState<'w' | 'b'>('w');
   const [startPlyOffset, setStartPlyOffset] = useState<number>(0); // 0 = move 1
+  const [maxTrainingMoves, setMaxTrainingMoves] = useState<number>(loadSavedMaxTrainingMoves);
+  const [dailyCaps, setDailyCaps] = useState(loadSavedDailyCaps);
+  const [dailyUsage, setDailyUsage] = useState<Sm2DailyUsage>(loadTodayUsage);
+  const [sm2SubTab, setSm2SubTab] = useState<'queue' | 'critical' | 'suspended'>('queue');
+  const [trainSessionMode, setTrainSessionMode] =
+    useState<TrainSm2SessionMode>(loadSavedSm2SessionMode);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(TRAIN_SM2_SESSION_MODE_KEY, trainSessionMode);
+    } catch {
+      // ignore storage errors
+    }
+  }, [trainSessionMode]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(TRAIN_MAX_MOVES_STORAGE_KEY, String(maxTrainingMoves));
+    } catch {
+      // ignore storage errors
+    }
+  }, [maxTrainingMoves]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(TRAIN_DAILY_CAPS_STORAGE_KEY, JSON.stringify(dailyCaps));
+    } catch {
+      // ignore storage errors
+    }
+  }, [dailyCaps]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(TRAIN_DAILY_USAGE_STORAGE_KEY, JSON.stringify(dailyUsage));
+    } catch {
+      // ignore storage errors
+    }
+  }, [dailyUsage]);
+
+  const maxTrainingPlies = maxTrainingMoves > 0 ? maxTrainingMoves * 2 : null;
 
   // Active session state
   const [mode, setMode] = useState<'select' | 'session'>('select');
@@ -322,6 +551,17 @@ export function TrainView({
   const [lastSm2Grade, setLastSm2Grade] = useState<Sm2Grade | null>(null);
   const [weakQueueIndex, setWeakQueueIndex] = useState<number>(-1);
   const [activeWeakTarget, setActiveWeakTarget] = useState<WeakPointItem | null>(null);
+  const [activeSm2Card, setActiveSm2Card] = useState<Sm2PositionCardItem | null>(null);
+  const [activeSessionMode, setActiveSessionMode] = useState<TrainSm2SessionMode>('full_line');
+  const [moveOutcomeByFen, setMoveOutcomeByFen] = useState<
+    Record<string, 'pass' | 'hint' | 'fail'>
+  >({});
+  const [evaluatedSummary, setEvaluatedSummary] = useState<{
+    total: number;
+    passed: number;
+    hinted: number;
+    failed: number;
+  } | null>(null);
 
   // Session counters
   const [correctCount, setCorrectCount] = useState<number>(0);
@@ -331,9 +571,11 @@ export function TrainView({
   const [isComplete, setIsComplete] = useState<boolean>(false);
 
   const flashTimerRef = useRef<number | null>(null);
+  const autoOppTimerRef = useRef<number | null>(null);
   const recordedCompletionRef = useRef<boolean>(false);
   const hintAssistedPlyRef = useRef<string | null>(null);
   const preCompletionSm2BaseRef = useRef<Sm2Record | null>(null);
+  const evaluatedPositionsRef = useRef<Map<string, EvaluatedPositionEntry>>(new Map());
   const seenRandomBranchKeysRef = useRef<Set<string>>(new Set());
   const randomMovePickCountsRef = useRef<Map<string, number>>(new Map());
   const lastRandomBranchKeyRef = useRef<string | null>(null);
@@ -343,6 +585,10 @@ export function TrainView({
     if (flashTimerRef.current !== null) {
       window.clearTimeout(flashTimerRef.current);
       flashTimerRef.current = null;
+    }
+    if (autoOppTimerRef.current !== null) {
+      window.clearTimeout(autoOppTimerRef.current);
+      autoOppTimerRef.current = null;
     }
   }, []);
 
@@ -397,27 +643,65 @@ export function TrainView({
     return valid.size > 0 ? valid : undefined;
   }, [selectedLineIds, activePoolLines]);
 
-  const sm2DueLines = useMemo(() => {
-    return activePoolLines
-      .map((entry) => {
-        const key = makeLineSm2Key(entry.line.id, playerSide);
-        const rec = sm2Records[key];
-        return { entry, key, rec, isDue: isSm2DueToday(rec) };
-      })
-      .filter((item) => item.isDue)
-      .sort((a, b) => {
-        // Prioritize overdue/failed reviewed lines first, then new lines
-        const aReviewed = a.rec ? 1 : 0;
-        const bReviewed = b.rec ? 1 : 0;
-        if (aReviewed !== bReviewed) return bReviewed - aReviewed;
-        const aFail = a.rec?.failCount ?? 0;
-        const bFail = b.rec?.failCount ?? 0;
-        if (aFail !== bFail) return bFail - aFail;
-        const aDue = a.rec ? Date.parse(a.rec.nextReview) || 0 : Number.MAX_SAFE_INTEGER;
-        const bDue = b.rec ? Date.parse(b.rec.nextReview) || 0 : Number.MAX_SAFE_INTEGER;
-        return aDue - bDue;
+  const sm2CardStats = useMemo(() => {
+    const todayKey = getLocalDateKey();
+    const activeNewDone = dailyUsage.date === todayKey ? dailyUsage.newDone : 0;
+    const activeReviewsDone = dailyUsage.date === todayKey ? dailyUsage.reviewsDone : 0;
+    const toInput = (entry: (typeof searchIndex.lines)[number]) => ({
+      line: entry.line,
+      volumeLabel: entry.volumeLabel,
+      volumeAccent: entry.volumeAccent,
+      chapterKey: entry.chapterKey,
+      chapterLabel: entry.chapterLabel,
+    });
+    return buildSm2PositionCards({
+      poolEntries: activePoolLines.map(toInput),
+      allEntries: searchIndex.lines.map(toInput),
+      sm2Records,
+      chapterStates: chapterTrainingStates,
+      playerSide,
+      maxPly: maxTrainingPlies,
+      dailyNewLimit: dailyCaps.newPerDay,
+      dailyReviewLimit: dailyCaps.reviewsPerDay,
+      newDoneToday: activeNewDone,
+      reviewsDoneToday: activeReviewsDone,
+    });
+  }, [
+    activePoolLines,
+    searchIndex.lines,
+    sm2Records,
+    chapterTrainingStates,
+    playerSide,
+    maxTrainingPlies,
+    dailyCaps,
+    dailyUsage,
+  ]);
+
+  const sm2DueCards = sm2CardStats.dueCards;
+
+  // Map normalized FEN -> all lineIds/chapterLabels for attaching metadata on failures
+  const positionRefsByFen = useMemo(() => {
+    const map = new Map<string, { lineIds: string[]; chapterLabels: string[]; minPly: number }>();
+    for (const c of sm2CardStats.allCards) {
+      map.set(c.normalizedFen, {
+        lineIds: c.lineIds,
+        chapterLabels: c.chapterLabels,
+        minPly: c.minPly,
       });
-  }, [activePoolLines, sm2Records, playerSide]);
+    }
+    return map;
+  }, [sm2CardStats.allCards]);
+
+  // Count pending unique SM-2 cards per line for subtle badge inside line picker
+  const dueCardsCountByLineId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const card of sm2DueCards) {
+      for (const lid of card.lineIds) {
+        map.set(lid, (map.get(lid) ?? 0) + 1);
+      }
+    }
+    return map;
+  }, [sm2DueCards]);
 
   const weakPoints = useMemo(
     () =>
@@ -430,6 +714,7 @@ export function TrainView({
         chapterFilterKey: selectedChapterKey,
         lineIdsFilter: effectiveSelectedIds,
         sideFilter: playerSide,
+        maxPly: maxTrainingPlies,
       }),
     [
       lines,
@@ -440,6 +725,7 @@ export function TrainView({
       selectedChapterKey,
       effectiveSelectedIds,
       playerSide,
+      maxTrainingPlies,
     ]
   );
 
@@ -530,31 +816,75 @@ export function TrainView({
         practiceKind?: TrainPracticeMode;
         weakItem?: WeakPointItem | null;
         weakIdx?: number;
+        sm2Card?: Sm2PositionCardItem | null;
+        sessionMode?: TrainSm2SessionMode;
       }
     ) => {
       clearTimers();
       recordedCompletionRef.current = false;
       hintAssistedPlyRef.current = null;
       preCompletionSm2BaseRef.current = null;
+      evaluatedPositionsRef.current.clear();
+      setMoveOutcomeByFen({});
+      setEvaluatedSummary(null);
       setLastSm2Saved(null);
       setLastSm2Grade(null);
 
+      const effectivePracticeKind = branchOpts?.practiceKind ?? 'normal';
+      const effectiveSessionMode: TrainSm2SessionMode =
+        branchOpts?.sessionMode ?? trainSessionMode;
+      const isCardSession =
+        (effectivePracticeKind === 'sm2' && Boolean(branchOpts?.sm2Card)) ||
+        (effectivePracticeKind === 'weak' && Boolean(branchOpts?.weakItem));
+      const isFullLineCard = isCardSession && effectiveSessionMode === 'full_line';
+
       let initialNodes: VariationNode[] = [];
       let fen = line.startingFen;
-      const targetBranch = branchOpts?.branchNodes ?? null;
+      let targetBranch = branchOpts?.branchNodes ?? null;
 
-      if (startNodeId) {
+      if (isFullLineCard && !targetBranch) {
+        const cardStartNode =
+          branchOpts?.sm2Card?.startNode ?? branchOpts?.weakItem?.startNode ?? null;
+        const reconstructed = buildFullLineBranchForCard(
+          line,
+          cardStartNode,
+          maxTrainingPlies,
+          branchOpts?.sm2Card?.expectedSans
+        );
+        targetBranch = reconstructed.branchNodes;
+      }
+
+      if (!isFullLineCard && startNodeId) {
         const pathToNode = findNodePathInLine(line, startNodeId);
         if (pathToNode && pathToNode.length > 0) {
           initialNodes = pathToNode;
           fen = pathToNode[pathToNode.length - 1].fullFenAfter;
         }
-      } else if (plyOffset > 0) {
+      } else if (!isFullLineCard && plyOffset > 0) {
         const sourceList = targetBranch ?? getMainlineNodes(line.rootNodes);
         const sliced = sourceList.slice(0, Math.min(plyOffset, sourceList.length));
         if (sliced.length > 0) {
           initialNodes = sliced;
           fen = sliced[sliced.length - 1].fullFenAfter;
+        }
+      }
+
+      // Direct tabiya guarantee ONLY for single-position mode
+      if (!isFullLineCard) {
+        if (
+          branchOpts?.sm2Card &&
+          initialNodes.length === 0 &&
+          branchOpts.sm2Card.startNode !== null
+        ) {
+          const norm = branchOpts.sm2Card.normalizedFen;
+          fen = norm.split(' ').length === 4 ? `${norm} 0 1` : norm;
+        } else if (
+          branchOpts?.weakItem &&
+          initialNodes.length === 0 &&
+          branchOpts.weakItem.startNode !== null
+        ) {
+          const norm = branchOpts.weakItem.normalizedFen;
+          fen = norm.split(' ').length === 4 ? `${norm} 0 1` : norm;
         }
       }
 
@@ -567,11 +897,13 @@ export function TrainView({
             ? line.rootNodes
             : initialNodes[initialNodes.length - 1].children;
 
-      setActivePracticeKind(branchOpts?.practiceKind ?? 'normal');
+      setActivePracticeKind(effectivePracticeKind);
+      setActiveSessionMode(effectiveSessionMode);
       setActiveWeakTarget(branchOpts?.weakItem ?? null);
+      setActiveSm2Card(branchOpts?.sm2Card ?? null);
       setWeakQueueIndex(branchOpts?.weakIdx ?? -1);
       setActiveLine(line);
-      setActiveStartNodeId(startNodeId);
+      setActiveStartNodeId(isFullLineCard ? null : startNodeId);
       setActiveBranchNodes(targetBranch);
       setIsRandomSession(Boolean(branchOpts?.fromRandom));
       setPlayerSide(side);
@@ -605,17 +937,61 @@ export function TrainView({
         const weakHint = branchOpts?.weakItem?.playedWrongSan
           ? ` (En tu partida jugaste ${branchOpts.weakItem.playedWrongSan}.)`
           : '';
+        const targetMoveNum = branchOpts?.sm2Card
+          ? Math.ceil(branchOpts.sm2Card.minPly / 2)
+          : null;
         setFeedback({
           kind: 'start',
           title:
             getTurnFromFen(fen) === side
-              ? `Tu turno (${side === 'w' ? 'Blancas' : 'Negras'}). Realiza la siguiente jugada del repertorio.${weakHint}`
-              : 'Pulsa «Siguiente jugada» para ver el movimiento del rival.',
+              ? isFullLineCard && targetMoveNum
+                ? `Línea completa desde el inicio (objetivo en jug. ${targetMoveNum}). Tu turno (${side === 'w' ? 'Blancas' : 'Negras'}).`
+                : `Tu turno (${side === 'w' ? 'Blancas' : 'Negras'}). Realiza la siguiente jugada del repertorio.${weakHint}`
+              : isFullLineCard
+                ? 'El rival abrirá la línea automáticamente…'
+                : 'Pulsa «Siguiente jugada» para ver el movimiento del rival.',
           comments: rootComments,
         });
       }
     },
-    [clearTimers]
+    [clearTimers, trainSessionMode, maxTrainingPlies]
+  );
+
+  const launchSm2Card = useCallback(
+    (card: Sm2PositionCardItem, overrideMode?: TrainSm2SessionMode) => {
+      const nextMode = overrideMode ?? trainSessionMode;
+      startSession(
+        card.line,
+        card.side,
+        nextMode === 'position' ? (card.startNode?.id ?? null) : null,
+        0,
+        {
+          practiceKind: 'sm2',
+          sm2Card: card,
+          sessionMode: nextMode,
+        }
+      );
+    },
+    [startSession, trainSessionMode]
+  );
+
+  const launchWeakItem = useCallback(
+    (item: WeakPointItem, idx: number, overrideMode?: TrainSm2SessionMode) => {
+      const nextMode = overrideMode ?? trainSessionMode;
+      startSession(
+        item.line,
+        item.side,
+        nextMode === 'position' ? (item.startNode?.id ?? null) : null,
+        0,
+        {
+          practiceKind: 'weak',
+          weakItem: item,
+          weakIdx: idx,
+          sessionMode: nextMode,
+        }
+      );
+    },
+    [startSession, trainSessionMode]
   );
 
   const startRandomSession = useCallback(
@@ -702,10 +1078,26 @@ export function TrainView({
     }
   }, [mode, activeLine, isComplete, targetNextNode]);
 
-  // Advance the opponent's move strictly when the user clicks "Siguiente jugada" (or picks a specific subvariation)
+  const activeTargetCardFen =
+    activePracticeKind === 'sm2' && activeSm2Card
+      ? activeSm2Card.normalizedFen
+      : activePracticeKind === 'weak' && activeWeakTarget
+        ? activeWeakTarget.normalizedFen
+        : null;
+
+  const isCardSession = Boolean(activeTargetCardFen);
+  const isFullLineCardSession = isCardSession && activeSessionMode === 'full_line';
+  const isSinglePositionCardMode = isCardSession && activeSessionMode === 'position';
+  const isAutoOpponentMode = isFullLineCardSession;
+
+  // Advance the opponent's move (manually via button/Space, or automatically in full-line card mode)
   const handlePlayOpponentMove = useCallback(
     (forcedOppMove?: VariationNode) => {
       if (!isWaitingForOpponent) return;
+      if (autoOppTimerRef.current !== null) {
+        window.clearTimeout(autoOppTimerRef.current);
+        autoOppTimerRef.current = null;
+      }
       const oppMove = forcedOppMove ?? targetNextNode;
       if (!oppMove) return;
 
@@ -723,9 +1115,12 @@ export function TrainView({
       setHintSquares(null);
       hintAssistedPlyRef.current = null;
       setSelectedSquare(null);
-      const hasNextMove = followedTargetBranch && activeBranchNodes
-        ? nextPlayedLen < activeBranchNodes.length
-        : getNextChildren(oppMove).length > 0;
+      const hasNextMove =
+        followedTargetBranch && activeBranchNodes
+          ? nextPlayedLen < activeBranchNodes.length
+          : getNextChildren(oppMove).some(
+              (c) => !isFullLineCardSession || maxTrainingPlies === null || getMovePly(c) <= maxTrainingPlies
+            );
       const oppComments = collectNodeComments(oppMove);
 
       if (!hasNextMove) {
@@ -743,10 +1138,37 @@ export function TrainView({
         });
       }
     },
-    [isWaitingForOpponent, targetNextNode, playedNodes.length, activeBranchNodes, playerSide]
+    [
+      isWaitingForOpponent,
+      targetNextNode,
+      playedNodes.length,
+      activeBranchNodes,
+      playerSide,
+      isFullLineCardSession,
+      maxTrainingPlies,
+    ]
   );
 
-  // Compute accuracy and save progress + SM-2 record once upon completion
+  // Automatic theoretical opponent response during full-line SM-2 / weak-point drills
+  useEffect(() => {
+    if (!isAutoOpponentMode || !isWaitingForOpponent) return;
+    if (autoOppTimerRef.current !== null) {
+      window.clearTimeout(autoOppTimerRef.current);
+    }
+    const delayMs = playedNodes.length === 0 ? 320 : 420;
+    autoOppTimerRef.current = window.setTimeout(() => {
+      autoOppTimerRef.current = null;
+      handlePlayOpponentMove();
+    }, delayMs);
+    return () => {
+      if (autoOppTimerRef.current !== null) {
+        window.clearTimeout(autoOppTimerRef.current);
+        autoOppTimerRef.current = null;
+      }
+    };
+  }, [isAutoOpponentMode, isWaitingForOpponent, playedNodes.length, handlePlayOpponentMove]);
+
+  // Compute accuracy and save progress + SM-2 record(s) once upon completion
   const totalScoredActions = correctCount + mistakesCount + assistedCount;
   const accuracyPct =
     totalScoredActions > 0 ? Math.round((correctCount / totalScoredActions) * 100) : 100;
@@ -764,28 +1186,158 @@ export function TrainView({
       practicedAt: new Date().toISOString(),
     });
 
-    const autoGrade = computeAutomaticSm2Grade(mistakesCount, assistedCount);
-    const sm2Key =
-      activePracticeKind === 'weak' && activeWeakTarget
-        ? makePositionSm2Key(activeLine.id, activeWeakTarget.normalizedFen, playerSide)
-        : makeLineSm2Key(activeLine.id, playerSide);
-    const base =
-      sm2Records[sm2Key] ??
-      createInitialSm2Record({
+    const targetCardFen = activeTargetCardFen;
+    if (!targetCardFen) return;
+
+    const buildMergedBase = (
+      sm2Key: string,
+      sharedMeta?: { lineIds?: string[]; chapterLabels?: string[]; minPly?: number }
+    ): Sm2Record => {
+      const refFromMap = positionRefsByFen.get(sm2Key);
+      const fallbackChapter =
+        searchIndex.lines.find((e) => e.line.id === activeLine.id)?.chapterLabel ||
+        activeLine.provenance.chapter ||
+        activeLine.title;
+      const lineIds = Array.from(
+        new Set(
+          [
+            ...(sharedMeta?.lineIds ?? []),
+            ...(refFromMap?.lineIds ?? []),
+            activeLine.id,
+          ].filter(Boolean)
+        )
+      );
+      const chapterLabels = Array.from(
+        new Set(
+          [
+            ...(sharedMeta?.chapterLabels ?? []),
+            ...(refFromMap?.chapterLabels ?? []),
+            fallbackChapter,
+          ].filter(Boolean)
+        )
+      );
+      const minPlyVal = sharedMeta?.minPly ?? refFromMap?.minPly;
+
+      const existing =
+        sm2Records[sm2Key] ??
+        createInitialSm2Record({
+          key: sm2Key,
+          kind: 'position',
+          lineId: activeLine.id,
+          lineIds,
+          chapterLabels,
+          normalizedFen: sm2Key,
+          side: playerSide,
+          minPly: minPlyVal,
+        });
+      return {
+        ...existing,
         key: sm2Key,
-        kind: activePracticeKind === 'weak' && activeWeakTarget ? 'position' : 'line',
-        lineId: activeLine.id,
-        normalizedFen:
-          activePracticeKind === 'weak' && activeWeakTarget
-            ? activeWeakTarget.normalizedFen
-            : undefined,
-        side: playerSide,
+        normalizedFen: sm2Key,
+        lineIds: Array.from(
+          new Set([...(existing.lineIds ?? []), existing.lineId, ...lineIds].filter(Boolean))
+        ),
+        chapterLabels: Array.from(
+          new Set([...(existing.chapterLabels ?? []), ...chapterLabels].filter(Boolean))
+        ),
+        ...(minPlyVal !== undefined
+          ? {
+              minPly:
+                existing.minPly !== undefined
+                  ? Math.min(existing.minPly, minPlyVal)
+                  : minPlyVal,
+            }
+          : {}),
+      };
+    };
+
+    const targetSharedMeta =
+      activePracticeKind === 'sm2' && activeSm2Card
+        ? {
+            lineIds: activeSm2Card.lineIds,
+            chapterLabels: activeSm2Card.chapterLabels,
+            minPly: activeSm2Card.minPly,
+          }
+        : activePracticeKind === 'weak' && activeWeakTarget
+          ? {
+              lineIds: activeWeakTarget.lineIds,
+              chapterLabels: activeWeakTarget.chapterLabels,
+              minPly: positionRefsByFen.get(makePositionSm2Key(targetCardFen))?.minPly,
+            }
+          : undefined;
+
+    if (isFullLineCardSession && evaluatedPositionsRef.current.size > 0) {
+      // Full-line mode: update SM-2 progress for every player-turn position evaluated in this run
+      let passed = 0;
+      let hinted = 0;
+      let failed = 0;
+      let targetUpdated: Sm2Record | null = null;
+      let targetGrade: Sm2Grade | null = null;
+      const targetKey = makePositionSm2Key(targetCardFen);
+
+      for (const entry of evaluatedPositionsRef.current.values()) {
+        if (entry.grade === 'again') failed++;
+        else if (entry.grade === 'hard') hinted++;
+        else passed++;
+
+        const isTarget = entry.normFen === targetKey;
+        const baseWithRefs = buildMergedBase(
+          entry.normFen,
+          isTarget ? targetSharedMeta : { minPly: entry.movePly }
+        );
+        const updated = applySm2Grade(baseWithRefs, entry.grade);
+        onSaveSm2Record(updated);
+
+        if (isTarget) {
+          preCompletionSm2BaseRef.current = baseWithRefs;
+          targetUpdated = updated;
+          targetGrade = entry.grade;
+        }
+      }
+
+      if (!targetUpdated) {
+        const autoGrade = computeAutomaticSm2Grade(mistakesCount, assistedCount);
+        const targetBase = buildMergedBase(targetKey, targetSharedMeta);
+        preCompletionSm2BaseRef.current = targetBase;
+        targetUpdated = applySm2Grade(targetBase, autoGrade);
+        targetGrade = autoGrade;
+        onSaveSm2Record(targetUpdated);
+      }
+
+      setLastSm2Saved(targetUpdated);
+      setLastSm2Grade(targetGrade);
+      setEvaluatedSummary({
+        total: evaluatedPositionsRef.current.size,
+        passed,
+        hinted,
+        failed,
       });
-    preCompletionSm2BaseRef.current = base;
-    const updated = applySm2Grade(base, autoGrade);
-    setLastSm2Saved(updated);
-    setLastSm2Grade(autoGrade);
-    onSaveSm2Record(updated);
+    } else {
+      // Single-position mode: update only the target card record
+      const autoGrade = computeAutomaticSm2Grade(mistakesCount, assistedCount);
+      const sm2Key = makePositionSm2Key(targetCardFen);
+      const baseWithRefs = buildMergedBase(sm2Key, targetSharedMeta);
+      preCompletionSm2BaseRef.current = baseWithRefs;
+      const updated = applySm2Grade(baseWithRefs, autoGrade);
+      setLastSm2Saved(updated);
+      setLastSm2Grade(autoGrade);
+      onSaveSm2Record(updated);
+    }
+
+    // Track daily anti-avalanche cap usage once per SM-2 card reviewed
+    if (activePracticeKind === 'sm2' && activeSm2Card) {
+      const todayKey = getLocalDateKey();
+      const wasNew = activeSm2Card.isNew;
+      setDailyUsage((prev) => {
+        const baseUsage =
+          prev.date === todayKey ? prev : { date: todayKey, newDone: 0, reviewsDone: 0 };
+        return {
+          date: todayKey,
+          newDone: baseUsage.newDone + (wasNew ? 1 : 0),
+          reviewsDone: baseUsage.reviewsDone + (wasNew ? 0 : 1),
+        };
+      });
+    }
   }, [
     mode,
     isComplete,
@@ -796,7 +1348,12 @@ export function TrainView({
     mistakesCount,
     assistedCount,
     activePracticeKind,
+    activeSm2Card,
     activeWeakTarget,
+    activeTargetCardFen,
+    isFullLineCardSession,
+    positionRefsByFen,
+    searchIndex.lines,
     sm2Records,
     onRecordProgress,
     onSaveSm2Record,
@@ -805,29 +1362,43 @@ export function TrainView({
   const handleManualSm2Grade = useCallback(
     (grade: Sm2Grade) => {
       if (!activeLine) return;
-      const sm2Key =
-        activePracticeKind === 'weak' && activeWeakTarget
-          ? makePositionSm2Key(activeLine.id, activeWeakTarget.normalizedFen, playerSide)
-          : makeLineSm2Key(activeLine.id, playerSide);
+      const targetCardFen =
+        activePracticeKind === 'sm2' && activeSm2Card
+          ? activeSm2Card.normalizedFen
+          : activePracticeKind === 'weak' && activeWeakTarget
+            ? activeWeakTarget.normalizedFen
+            : null;
+      if (!targetCardFen) return;
+
+      const sm2Key = makePositionSm2Key(targetCardFen);
       const base =
         preCompletionSm2BaseRef.current ??
         sm2Records[sm2Key] ??
         createInitialSm2Record({
           key: sm2Key,
-          kind: activePracticeKind === 'weak' && activeWeakTarget ? 'position' : 'line',
+          kind: 'position',
           lineId: activeLine.id,
-          normalizedFen:
-            activePracticeKind === 'weak' && activeWeakTarget
-              ? activeWeakTarget.normalizedFen
-              : undefined,
+          lineIds: activeSm2Card?.lineIds ?? activeWeakTarget?.lineIds,
+          chapterLabels: activeSm2Card?.chapterLabels ?? activeWeakTarget?.chapterLabels,
+          normalizedFen: sm2Key,
           side: playerSide,
+          minPly: activeSm2Card?.minPly ?? positionRefsByFen.get(sm2Key)?.minPly,
         });
       const updated = applySm2Grade(base, grade);
       setLastSm2Saved(updated);
       setLastSm2Grade(grade);
       onSaveSm2Record(updated);
     },
-    [activeLine, activePracticeKind, activeWeakTarget, playerSide, sm2Records, onSaveSm2Record]
+    [
+      activeLine,
+      activePracticeKind,
+      activeSm2Card,
+      activeWeakTarget,
+      positionRefsByFen,
+      playerSide,
+      sm2Records,
+      onSaveSm2Record,
+    ]
   );
 
   const progressStats = useMemo(() => {
@@ -874,19 +1445,74 @@ export function TrainView({
           title: 'No es la jugada del repertorio',
           detail: `${legalMove.san} no figura en esta línea de Marin. Inténtalo de nuevo o usa «Pista».`,
         });
-        // Persist position-level failure for "Puntos débiles"
+        // In full-line card mode, record the failure for batch SM-2 update upon completion.
+        // In other modes, persist position-level failure immediately as before.
         const normFen = normalizeFen(currentFen);
-        const posKey = makePositionSm2Key(activeLine.id, normFen, playerSide);
-        const existingPos =
-          sm2Records[posKey] ??
-          createInitialSm2Record({
-            key: posKey,
-            kind: 'position',
-            lineId: activeLine.id,
-            normalizedFen: normFen,
-            side: playerSide,
-          });
-        onSaveSm2Record(applySm2Grade(existingPos, 'again'));
+        const refMove = expectedNextNodes[0];
+        const movePly = refMove ? getMovePly(refMove) : playedNodes.length + 1;
+        if (maxTrainingPlies === null || movePly <= maxTrainingPlies) {
+          const posKey = makePositionSm2Key(normFen);
+          if (isFullLineCardSession) {
+            const prevEval = evaluatedPositionsRef.current.get(posKey);
+            evaluatedPositionsRef.current.set(posKey, {
+              normFen: posKey,
+              grade: 'again',
+              movePly,
+              san: refMove?.san ?? '',
+              lineId: activeLine.id,
+              hadWrongAttempt: true,
+              hadHint: prevEval?.hadHint ?? false,
+            });
+            setMoveOutcomeByFen((prev) => ({ ...prev, [posKey]: 'fail' }));
+          } else {
+            const sharedRef = positionRefsByFen.get(posKey);
+            const fallbackChapter =
+              searchIndex.lines.find((e) => e.line.id === activeLine.id)?.chapterLabel ||
+              activeLine.provenance.chapter ||
+              activeLine.title;
+            const existingPos =
+              sm2Records[posKey] ??
+              createInitialSm2Record({
+                key: posKey,
+                kind: 'position',
+                lineId: activeLine.id,
+                lineIds: sharedRef?.lineIds ?? [activeLine.id],
+                chapterLabels: sharedRef?.chapterLabels ?? [fallbackChapter],
+                normalizedFen: posKey,
+                side: playerSide,
+                minPly: sharedRef?.minPly ?? movePly,
+              });
+            const mergedPos: Sm2Record = {
+              ...existingPos,
+              key: posKey,
+              normalizedFen: posKey,
+              lineIds: Array.from(
+                new Set(
+                  [
+                    ...(existingPos.lineIds ?? []),
+                    existingPos.lineId,
+                    ...(sharedRef?.lineIds ?? []),
+                    activeLine.id,
+                  ].filter(Boolean)
+                )
+              ),
+              chapterLabels: Array.from(
+                new Set(
+                  [
+                    ...(existingPos.chapterLabels ?? []),
+                    ...(sharedRef?.chapterLabels ?? []),
+                    fallbackChapter,
+                  ].filter(Boolean)
+                )
+              ),
+              minPly:
+                existingPos.minPly !== undefined
+                  ? Math.min(existingPos.minPly, sharedRef?.minPly ?? movePly)
+                  : (sharedRef?.minPly ?? movePly),
+            };
+            onSaveSm2Record(applySm2Grade(mergedPos, 'again'));
+          }
+        }
         return false;
       }
 
@@ -899,6 +1525,31 @@ export function TrainView({
       const isMainline = activeBranchNodes ? matchesTargetBranch : matchIdx === 0;
       const moveComments = collectNodeComments(matchedNode);
       const wasHintAssisted = hintAssistedPlyRef.current === currentFen;
+
+      // Record per-move evaluation for full-line card mode (first try without error/hint = 'good')
+      if (isFullLineCardSession) {
+        const movePly = getMovePly(matchedNode);
+        if (maxTrainingPlies === null || movePly <= maxTrainingPlies) {
+          const posKey = makePositionSm2Key(normalizeFen(currentFen));
+          const prevEval = evaluatedPositionsRef.current.get(posKey);
+          const hadWrong = Boolean(prevEval?.hadWrongAttempt);
+          const hadHint = Boolean(prevEval?.hadHint) || wasHintAssisted;
+          const nextGrade: Sm2Grade = hadWrong ? 'again' : hadHint ? 'hard' : 'good';
+          evaluatedPositionsRef.current.set(posKey, {
+            normFen: posKey,
+            grade: nextGrade,
+            movePly,
+            san: matchedNode.san,
+            lineId: activeLine.id,
+            hadWrongAttempt: hadWrong,
+            hadHint,
+          });
+          setMoveOutcomeByFen((prev) => ({
+            ...prev,
+            [posKey]: hadWrong ? 'fail' : hadHint ? 'hint' : 'pass',
+          }));
+        }
+      }
 
       const nextPlayedLen = playedNodes.length + 1;
       setPlayedNodes((prev) => [...prev, matchedNode]);
@@ -921,15 +1572,27 @@ export function TrainView({
       }
 
       const hasMore =
-        activeBranchNodes && matchesTargetBranch
+        !isSinglePositionCardMode &&
+        (activeBranchNodes && matchesTargetBranch
           ? nextPlayedLen < activeBranchNodes.length
-          : matchedNode.children.length > 0;
+          : matchedNode.children.some(
+              (c) =>
+                !isFullLineCardSession ||
+                maxTrainingPlies === null ||
+                getMovePly(c) <= maxTrainingPlies
+            ));
       setFeedback({
         kind: isMainline ? 'correct' : 'subvariation',
         title: isMainline
-          ? `¡Correcto! ${formatMoveNumberPrefix(matchedNode)}${activeBranchNodes ? ' (variante activa)' : ' (línea principal)'}`
+          ? `¡Correcto! ${formatMoveNumberPrefix(matchedNode)}${isSinglePositionCardMode ? '' : activeBranchNodes ? ' (variante activa)' : ' (línea principal)'}`
           : `¡Válida! ${formatMoveNumberPrefix(matchedNode)} (subvariante del repertorio)`,
-        detail: hasMore ? undefined : 'Has completado esta variante.',
+        detail: hasMore
+          ? undefined
+          : isSinglePositionCardMode
+            ? 'Tarjeta resuelta y programada en SM-2.'
+            : isFullLineCardSession
+              ? 'Línea completada. Actualizando SM-2 de las posiciones evaluadas.'
+              : 'Has completado esta variante.',
         comments: moveComments,
       });
 
@@ -950,6 +1613,11 @@ export function TrainView({
       activeBranchNodes,
       targetNextNode,
       playedNodes.length,
+      maxTrainingPlies,
+      positionRefsByFen,
+      searchIndex.lines,
+      isFullLineCardSession,
+      isSinglePositionCardMode,
       sm2Records,
       onSaveSm2Record,
     ]
@@ -1024,12 +1692,43 @@ export function TrainView({
       setAssistedCount((c) => c + 1);
       setStreak(0);
     }
+    if (isFullLineCardSession && activeLine) {
+      const movePly = getMovePly(target);
+      if (maxTrainingPlies === null || movePly <= maxTrainingPlies) {
+        const posKey = makePositionSm2Key(normalizeFen(currentFen));
+        const prevEval = evaluatedPositionsRef.current.get(posKey);
+        const hadWrong = Boolean(prevEval?.hadWrongAttempt);
+        evaluatedPositionsRef.current.set(posKey, {
+          normFen: posKey,
+          grade: hadWrong ? 'again' : 'hard',
+          movePly,
+          san: target.san,
+          lineId: activeLine.id,
+          hadWrongAttempt: hadWrong,
+          hadHint: true,
+        });
+        setMoveOutcomeByFen((prev) => ({
+          ...prev,
+          [posKey]: hadWrong ? 'fail' : 'hint',
+        }));
+      }
+    }
     setFeedback({
       kind: 'hint',
       title: `Pista 2/2: ${formatMoveNumberPrefix(target)}`,
       detail: 'Jugada marcada como asistida por pista para el cálculo SM-2.',
     });
-  }, [targetNextNode, currentTurn, playerSide, isComplete, hintStep, currentFen]);
+  }, [
+    targetNextNode,
+    currentTurn,
+    playerSide,
+    isComplete,
+    hintStep,
+    currentFen,
+    isFullLineCardSession,
+    activeLine,
+    maxTrainingPlies,
+  ]);
 
   // Keyboard shortcuts:
   // - Waiting for opponent: ArrowRight, Enter or Space advances to next move
@@ -1088,10 +1787,31 @@ export function TrainView({
   ]);
 
   const handleRevealSolution = () => {
-    if (!targetNextNode || currentTurn !== playerSide || isComplete) return;
+    if (!targetNextNode || currentTurn !== playerSide || isComplete || !activeLine) return;
     const target = targetNextNode;
     const moveComments = collectNodeComments(target);
     const nextPlayedLen = playedNodes.length + 1;
+    if (isFullLineCardSession) {
+      const movePly = getMovePly(target);
+      if (maxTrainingPlies === null || movePly <= maxTrainingPlies) {
+        const posKey = makePositionSm2Key(normalizeFen(currentFen));
+        const prevEval = evaluatedPositionsRef.current.get(posKey);
+        const hadWrong = Boolean(prevEval?.hadWrongAttempt);
+        evaluatedPositionsRef.current.set(posKey, {
+          normFen: posKey,
+          grade: hadWrong ? 'again' : 'hard',
+          movePly,
+          san: target.san,
+          lineId: activeLine.id,
+          hadWrongAttempt: hadWrong,
+          hadHint: true,
+        });
+        setMoveOutcomeByFen((prev) => ({
+          ...prev,
+          [posKey]: hadWrong ? 'fail' : 'hint',
+        }));
+      }
+    }
     setPlayedNodes((prev) => [...prev, target]);
     setCurrentFen(target.fullFenAfter);
     setSelectedSquare(null);
@@ -1104,9 +1824,16 @@ export function TrainView({
     setStreak(0);
     triggerFlash(target.to, 'green');
 
-    const hasMore = activeBranchNodes
-      ? nextPlayedLen < activeBranchNodes.length
-      : target.children.length > 0;
+    const hasMore =
+      !isSinglePositionCardMode &&
+      (activeBranchNodes
+        ? nextPlayedLen < activeBranchNodes.length
+        : target.children.some(
+            (c) =>
+              !isFullLineCardSession ||
+              maxTrainingPlies === null ||
+              getMovePly(c) <= maxTrainingPlies
+          ));
     setFeedback({
       kind: 'revealed',
       title: `Solución: ${formatMoveNumberPrefix(target)} (contada como ayudada)`,
@@ -1120,6 +1847,14 @@ export function TrainView({
 
   const handleRepeatLine = () => {
     if (!activeLine) return;
+    if (activePracticeKind === 'sm2' && activeSm2Card) {
+      launchSm2Card(activeSm2Card, activeSessionMode);
+      return;
+    }
+    if (activePracticeKind === 'weak' && activeWeakTarget) {
+      launchWeakItem(activeWeakTarget, weakQueueIndex, activeSessionMode);
+      return;
+    }
     const retryBranchNodes = isRandomSession
       ? (activeRandomBranchRef.current?.nodes ?? activeBranchNodes)
       : activeBranchNodes;
@@ -1128,7 +1863,12 @@ export function TrainView({
       playerSide,
       activeStartNodeId,
       activeStartNodeId ? 0 : startPlyOffset,
-      { branchNodes: retryBranchNodes, fromRandom: isRandomSession }
+      {
+        branchNodes: retryBranchNodes,
+        fromRandom: isRandomSession,
+        practiceKind: activePracticeKind,
+        sessionMode: activeSessionMode,
+      }
     );
   };
 
@@ -1137,6 +1877,102 @@ export function TrainView({
     setMode('select');
     setIsComplete(false);
   };
+
+  const handleSetCardSuspended = useCallback(
+    (card: { key: string; normalizedFen: string; side: 'w' | 'b'; lineId: string; lineIds?: string[]; chapterLabels?: string[]; minPly?: number }, suspended: boolean) => {
+      const key = makePositionSm2Key(card.normalizedFen);
+      const existing =
+        sm2Records[key] ??
+        createInitialSm2Record({
+          key,
+          kind: 'position',
+          lineId: card.lineId,
+          lineIds: card.lineIds,
+          chapterLabels: card.chapterLabels,
+          normalizedFen: key,
+          side: card.side,
+          minPly: card.minPly,
+        });
+      onSaveSm2Record({
+        ...existing,
+        key,
+        normalizedFen: key,
+        suspended,
+        updatedAt: new Date().toISOString(),
+      });
+    },
+    [sm2Records, onSaveSm2Record]
+  );
+
+  const handleClearCriticalFlag = useCallback(
+    (card: Sm2PositionCardItem) => {
+      const key = makePositionSm2Key(card.normalizedFen);
+      const existing = sm2Records[key];
+      if (!existing) return;
+      onSaveSm2Record({
+        ...existing,
+        isCritical: false,
+        consecutiveLapses: 0,
+        nextReview: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+    },
+    [sm2Records, onSaveSm2Record]
+  );
+
+  const handleSuspendCurrentPosition = useCallback(() => {
+    if (!activeLine) return;
+    const targetFen =
+      activePracticeKind === 'sm2' && activeSm2Card
+        ? activeSm2Card.normalizedFen
+        : activePracticeKind === 'weak' && activeWeakTarget
+          ? activeWeakTarget.normalizedFen
+          : currentFen;
+    if (!targetFen) return;
+    const normFen = normalizeFen(targetFen);
+    const sharedRef = positionRefsByFen.get(normFen);
+    handleSetCardSuspended(
+      {
+        key: normFen,
+        normalizedFen: normFen,
+        side: playerSide,
+        lineId: activeLine.id,
+        lineIds: activeSm2Card?.lineIds ?? activeWeakTarget?.lineIds ?? sharedRef?.lineIds,
+        chapterLabels:
+          activeSm2Card?.chapterLabels ?? activeWeakTarget?.chapterLabels ?? sharedRef?.chapterLabels,
+        minPly: activeSm2Card?.minPly ?? sharedRef?.minPly,
+      },
+      true
+    );
+
+    if (activePracticeKind === 'sm2') {
+      const next = sm2DueCards.find((c) => c.key !== normFen);
+      if (next) {
+        launchSm2Card(next);
+      } else {
+        setMode('select');
+        setIsComplete(false);
+      }
+      return;
+    }
+
+    setFeedback({
+      kind: 'hint',
+      title: 'Posición suspendida',
+      detail: 'No se volverá a preguntar en SM-2. Puedes reactivarla en la pestaña «Suspendidas».',
+    });
+  }, [
+    activeLine,
+    activePracticeKind,
+    activeSm2Card,
+    activeWeakTarget,
+    currentFen,
+    positionRefsByFen,
+    playerSide,
+    handleSetCardSuspended,
+    sm2DueCards,
+    launchSm2Card,
+  ]);
 
   const legalMovesFromSelected = useMemo(() => {
     if (!selectedSquare || mode !== 'session' || currentTurn !== playerSide || isComplete) {
@@ -1192,19 +2028,51 @@ export function TrainView({
   }, [currentNode, hintSquares, selectedSquare, legalMovesFromSelected, flashSquare]);
 
   // Only show PAST moves — never leak future PGN moves!
-  const playedMovesFormatted = useMemo(() => {
-    const parts: string[] = [];
-    playedNodes.forEach((n, idx) => {
-      if (n.turn === 'w') {
-        parts.push(`${n.moveNumber}. ${n.san}`);
-      } else if (idx === 0) {
-        parts.push(`${n.moveNumber}... ${n.san}`);
-      } else {
-        parts.push(n.san);
-      }
+  const playedMoveTokens = useMemo(() => {
+    const targetNorm = activeTargetCardFen ? makePositionSm2Key(activeTargetCardFen) : null;
+    return playedNodes.map((n, idx) => {
+      const prefix =
+        n.turn === 'w' ? `${n.moveNumber}. ` : idx === 0 ? `${n.moveNumber}... ` : '';
+      const beforeNorm = n.fenBefore ? normalizeFen(n.fenBefore) : null;
+      const isTargetMove = Boolean(targetNorm && beforeNorm === targetNorm);
+      const outcome = beforeNorm ? moveOutcomeByFen[beforeNorm] : undefined;
+      return {
+        id: n.id,
+        label: `${prefix}${n.san}`,
+        isPlayerMove: n.turn === playerSide,
+        isTargetMove,
+        outcome,
+      };
     });
-    return parts.join(' ');
-  }, [playedNodes]);
+  }, [playedNodes, activeTargetCardFen, moveOutcomeByFen, playerSide]);
+
+  const targetMoveAlreadyPlayed = useMemo(
+    () => playedMoveTokens.some((t) => t.isTargetMove),
+    [playedMoveTokens]
+  );
+
+  const isCurrentlyAtTargetPosition = useMemo(() => {
+    if (!activeTargetCardFen || !currentFen || isComplete) return false;
+    return (
+      currentTurn === playerSide &&
+      normalizeFen(currentFen) === makePositionSm2Key(activeTargetCardFen)
+    );
+  }, [activeTargetCardFen, currentFen, isComplete, currentTurn, playerSide]);
+
+  const activeTargetMoveNumber = useMemo(() => {
+    if (activePracticeKind === 'sm2' && activeSm2Card) {
+      return Math.ceil(activeSm2Card.minPly / 2);
+    }
+    if (activePracticeKind === 'weak' && activeWeakTarget?.startNode) {
+      return activeWeakTarget.startNode.turn === 'b'
+        ? activeWeakTarget.startNode.moveNumber + 1
+        : activeWeakTarget.startNode.moveNumber;
+    }
+    if (activePracticeKind === 'weak' && activeWeakTarget) {
+      return 1;
+    }
+    return null;
+  }, [activePracticeKind, activeSm2Card, activeWeakTarget]);
 
   const activeLineMeta = useMemo(() => {
     if (!activeLine) return null;
@@ -1255,16 +2123,50 @@ export function TrainView({
               </p>
             </div>
 
-            {todayPick && (
-              <button
-                type="button"
-                onClick={() => startSession(todayPick.line, todayPick.side, null, 0)}
-                className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-md bg-[#C9A462] px-4 py-2.5 text-[13px] font-semibold text-[#111317] transition-colors hover:bg-[#D8B779] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C9A462]/80"
+            <div className="flex flex-wrap items-center gap-2.5">
+              {/* Toggle: Línea completa (default) vs Solo posición */}
+              <div
+                role="group"
+                aria-label="Modo de sesión SM-2"
+                className="inline-flex shrink-0 items-center rounded-md border border-white/[0.12] bg-[#0F1115] p-0.5"
               >
-                <CalendarClock className="h-4 w-4" aria-hidden="true" />
-                <span>Repasar hoy</span>
-              </button>
-            )}
+                <button
+                  type="button"
+                  aria-pressed={trainSessionMode === 'full_line'}
+                  onClick={() => setTrainSessionMode('full_line')}
+                  className={`whitespace-nowrap rounded-[4px] px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
+                    trainSessionMode === 'full_line'
+                      ? 'bg-[#C9A462]/20 text-[#F4EBD7]'
+                      : 'text-[#8F98AB] hover:text-[#ECEEF2]'
+                  }`}
+                >
+                  Línea completa
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={trainSessionMode === 'position'}
+                  onClick={() => setTrainSessionMode('position')}
+                  className={`whitespace-nowrap rounded-[4px] px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
+                    trainSessionMode === 'position'
+                      ? 'bg-[#C9A462]/20 text-[#F4EBD7]'
+                      : 'text-[#8F98AB] hover:text-[#ECEEF2]'
+                  }`}
+                >
+                  Solo posición
+                </button>
+              </div>
+
+              {todayPick && (
+                <button
+                  type="button"
+                  onClick={() => startSession(todayPick.line, todayPick.side, null, 0)}
+                  className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-md bg-[#C9A462] px-4 py-2.5 text-[13px] font-semibold text-[#111317] transition-colors hover:bg-[#D8B779] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C9A462]/80"
+                >
+                  <CalendarClock className="h-4 w-4" aria-hidden="true" />
+                  <span>Repasar hoy</span>
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Training Mode Selector: Repaso normal | Repetición espaciada (SM-2) | Puntos débiles */}
@@ -1310,12 +2212,12 @@ export function TrainView({
               </span>
               <span
                 className={`rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${
-                  sm2DueLines.length > 0
+                  sm2DueCards.length > 0
                     ? 'bg-[#C9A462]/25 text-[#F4EBD7]'
                     : 'bg-white/[0.06] text-[#8F98AB]'
                 }`}
               >
-                {sm2DueLines.length}
+                {sm2DueCards.length}
               </span>
             </button>
 
@@ -1461,7 +2363,7 @@ export function TrainView({
                     availableLines.map((entry) => {
                       const isChecked = selectedLineIds.has(entry.line.id);
                       const p = trainingProgress[`${entry.line.id}:${playerSide}`];
-                      const sm2Rec = sm2Records[makeLineSm2Key(entry.line.id, playerSide)];
+                      const dueCountForLine = dueCardsCountByLineId.get(entry.line.id) ?? 0;
                       return (
                         <button
                           key={entry.line.id}
@@ -1504,8 +2406,8 @@ export function TrainView({
                           <div className="flex shrink-0 items-center gap-2 font-mono text-[10.5px] tabular-nums text-[#7C8699]">
                             <span>{entry.line.stats.totalMoves} jug.</span>
                             {practiceMode === 'sm2' && (
-                              <span className="text-[#D8B779]">
-                                {formatDueShortBadge(sm2Rec)}
+                              <span className={dueCountForLine > 0 ? 'text-[#D8B779]' : 'text-[#8ED0AC]'}>
+                                {dueCountForLine > 0 ? `${dueCountForLine} pend.` : 'Al día'}
                               </span>
                             )}
                             {practiceMode !== 'sm2' && p && (
@@ -1555,8 +2457,81 @@ export function TrainView({
                 </div>
               </div>
 
-              {practiceMode === 'normal' && (
+              <div>
+                <label
+                  htmlFor="train-max-depth"
+                  className="mb-1.5 block text-[11.5px] text-[#8F98AB]"
+                >
+                  Profundidad máxima (SM-2)
+                </label>
+                <select
+                  id="train-max-depth"
+                  value={maxTrainingMoves}
+                  onChange={(e) => setMaxTrainingMoves(Number.parseInt(e.target.value, 10))}
+                  className="w-full rounded border border-white/[0.12] bg-[#0F1115] px-2.5 py-2 text-[12.5px] text-[#ECEEF2] focus:border-[#C9A462]/60 focus:outline-none"
+                >
+                  {MAX_MOVES_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <p className="mt-1 text-[11px] text-[#7C8699]">
+                  No recorta el repertorio: Estudio, Buscar y Practicar IA mantienen todas las jugadas.
+                </p>
+              </div>
+
+              <div className="sm:col-span-2 grid gap-3 rounded-md border border-white/[0.07] bg-[#101319] p-3.5 sm:grid-cols-2">
                 <div>
+                  <label
+                    htmlFor="train-new-per-day"
+                    className="mb-1 flex items-center justify-between text-[11.5px] text-[#8F98AB]"
+                  >
+                    <span>Nuevas por día</span>
+                    <span className="font-mono text-[#ECEEF2] tabular-nums">
+                      {dailyUsage.date === getLocalDateKey() ? dailyUsage.newDone : 0}/{dailyCaps.newPerDay}
+                    </span>
+                  </label>
+                  <input
+                    id="train-new-per-day"
+                    type="number"
+                    min={0}
+                    max={20}
+                    value={dailyCaps.newPerDay}
+                    onChange={(e) => {
+                      const val = Math.max(0, Math.min(20, Number.parseInt(e.target.value, 10) || 0));
+                      setDailyCaps((prev) => ({ ...prev, newPerDay: val }));
+                    }}
+                    className="w-full rounded border border-white/[0.12] bg-[#0F1115] px-2.5 py-1.5 font-mono text-[12.5px] text-[#ECEEF2] tabular-nums focus:border-[#C9A462]/60 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="train-reviews-per-day"
+                    className="mb-1 flex items-center justify-between text-[11.5px] text-[#8F98AB]"
+                  >
+                    <span>Repasos por día</span>
+                    <span className="font-mono text-[#ECEEF2] tabular-nums">
+                      {dailyUsage.date === getLocalDateKey() ? dailyUsage.reviewsDone : 0}/{dailyCaps.reviewsPerDay}
+                    </span>
+                  </label>
+                  <input
+                    id="train-reviews-per-day"
+                    type="number"
+                    min={5}
+                    max={100}
+                    value={dailyCaps.reviewsPerDay}
+                    onChange={(e) => {
+                      const val = Math.max(5, Math.min(100, Number.parseInt(e.target.value, 10) || 5));
+                      setDailyCaps((prev) => ({ ...prev, reviewsPerDay: val }));
+                    }}
+                    className="w-full rounded border border-white/[0.12] bg-[#0F1115] px-2.5 py-1.5 font-mono text-[12.5px] text-[#ECEEF2] tabular-nums focus:border-[#C9A462]/60 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              {practiceMode === 'normal' && (
+                <div className="sm:col-span-2">
                   <label
                     htmlFor="train-start-move"
                     className="mb-1.5 block text-[11.5px] text-[#8F98AB]"
@@ -1679,28 +2654,41 @@ export function TrainView({
               </div>
             )}
 
-            {/* SM-2 Due Queue Panel */}
+            {/* SM-2 Due Queue Panel (anti-avalanche caps, wave states, critical & suspended filters) */}
             {practiceMode === 'sm2' && (
-              <div className="space-y-3 border-t border-white/[0.07] pt-4">
+              <div className="space-y-4 border-t border-white/[0.07] pt-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="space-y-0.5">
                     <p className="text-[13px] font-semibold text-[#ECEEF2]">
-                      {sm2DueLines.length === 0
-                        ? '¡Al día! No tienes repasos pendientes hoy.'
-                        : `${sm2DueLines.length} ${sm2DueLines.length === 1 ? 'línea pendiente' : 'líneas pendientes'} hoy`}
+                      {sm2DueCards.length === 0
+                        ? sm2CardStats.totalDueReviewsBeforeCap > 0 ||
+                          sm2CardStats.totalNewEligibleBeforeCap > 0
+                          ? '¡Meta diaria completada! El resto queda para mañana sin penalización.'
+                          : '¡Al día! No tienes posiciones SM-2 pendientes hoy.'
+                        : `${sm2DueCards.length} ${sm2DueCards.length === 1 ? 'tarjeta' : 'tarjetas'} en tu sesión de hoy (${sm2CardStats.dueReviewCards.length} repasos · ${sm2CardStats.dueNewCards.length} nuevas)`}
                     </p>
                     <p className="text-[12px] text-[#8F98AB]">
-                      Solo aparecen líneas cuya fecha de próximo repaso es hoy o anterior (y nuevas sin repasar).
+                      FEN normalizado (4 campos)
+                      {maxTrainingMoves > 0
+                        ? ` · máx. jug. ${maxTrainingMoves} (${maxTrainingPlies} plies)`
+                        : ' · sin límite'}
+                      {sm2CardStats.mergedDuplicatesCount > 0 && (
+                        <>
+                          {' '}· <span className="text-[#C9A462]">{sm2CardStats.mergedDuplicatesCount} dup. fusionados</span>
+                        </>
+                      )}
+                      {sm2CardStats.excludedDeepCount > 0 && (
+                        <> · {sm2CardStats.excludedDeepCount} &gt; jug. {maxTrainingMoves} omitidas</>
+                      )}
+                      {sm2CardStats.excludedPausedCount > 0 && (
+                        <> · {sm2CardStats.excludedPausedCount} en pausa</>
+                      )}
                     </p>
                   </div>
-                  {sm2DueLines.length > 0 && (
+                  {sm2DueCards.length > 0 && sm2SubTab === 'queue' && (
                     <button
                       type="button"
-                      onClick={() =>
-                        startSession(sm2DueLines[0].entry.line, playerSide, null, 0, {
-                          practiceKind: 'sm2',
-                        })
-                      }
+                      onClick={() => launchSm2Card(sm2DueCards[0])}
                       className="inline-flex items-center gap-2 rounded-md bg-[#C9A462] px-4 py-2 text-[13px] font-semibold text-[#111317] hover:bg-[#D8B779]"
                     >
                       <CalendarClock className="h-4 w-4" aria-hidden="true" />
@@ -1709,65 +2697,353 @@ export function TrainView({
                   )}
                 </div>
 
-                {sm2DueLines.length > 0 && (
+                {/* Sub-tabs: Cola de hoy | Críticas | Suspendidas */}
+                <div className="flex flex-wrap items-center gap-1.5 border-b border-white/[0.06] pb-2">
+                  <button
+                    type="button"
+                    onClick={() => setSm2SubTab('queue')}
+                    className={`rounded px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                      sm2SubTab === 'queue'
+                        ? 'bg-[#C9A462]/18 text-[#F4EBD7]'
+                        : 'text-[#8F98AB] hover:text-[#ECEEF2]'
+                    }`}
+                  >
+                    Cola de hoy ({sm2DueCards.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSm2SubTab('critical')}
+                    className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                      sm2SubTab === 'critical'
+                        ? 'bg-[#D98C5F]/22 text-[#F3B997]'
+                        : 'text-[#8F98AB] hover:text-[#ECEEF2]'
+                    }`}
+                  >
+                    <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+                    Críticas ({sm2CardStats.criticalCards.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSm2SubTab('suspended')}
+                    className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                      sm2SubTab === 'suspended'
+                        ? 'bg-white/[0.12] text-[#ECEEF2]'
+                        : 'text-[#8F98AB] hover:text-[#ECEEF2]'
+                    }`}
+                  >
+                    <Ban className="h-3.5 w-3.5" aria-hidden="true" />
+                    Suspendidas ({sm2CardStats.suspendedCards.length})
+                  </button>
+                </div>
+
+                {sm2SubTab === 'queue' && sm2DueCards.length > 0 && (
                   <div className="divide-y divide-white/[0.06] overflow-hidden rounded-md border border-white/[0.08] bg-[#111419]">
-                    {sm2DueLines.slice(0, 15).map(({ entry, rec }) => (
-                      <div
-                        key={entry.line.id}
-                        className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 text-[12.5px]"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span
-                              className="font-semibold"
-                              style={{ color: entry.volumeAccent }}
-                            >
-                              {entry.volumeLabel}
-                            </span>
-                            <span className="text-[#4F5666]" aria-hidden="true">·</span>
-                            <span className="truncate text-[#ECEEF2]">
-                              {entry.chapterLabel} — {entry.eventLabel}
-                            </span>
-                          </div>
-                          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-[#7C8699]">
-                            <span className="font-medium text-[#D8B779]">
-                              {formatDueShortBadge(rec)}
-                            </span>
-                            {rec && (
-                              <>
-                                <span>·</span>
-                                <span className="font-mono tabular-nums">
-                                  Int: {rec.interval}d
-                                </span>
-                                <span>·</span>
-                                <span className="font-mono tabular-nums">
-                                  EF: {rec.easeFactor.toFixed(2)}
-                                </span>
-                                {rec.failCount > 0 && (
-                                  <>
-                                    <span>·</span>
-                                    <span className="text-[#E5A780]">
-                                      {rec.failCount} {rec.failCount === 1 ? 'fallo' : 'fallos'}
-                                    </span>
-                                  </>
-                                )}
-                              </>
-                            )}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            startSession(entry.line, playerSide, null, 0, {
-                              practiceKind: 'sm2',
-                            })
-                          }
-                          className="shrink-0 rounded border border-[#C9A462]/40 bg-[#C9A462]/12 px-2.5 py-1 text-[11.5px] font-medium text-[#F4EBD7] hover:bg-[#C9A462]/22"
+                    {sm2DueCards.slice(0, 25).map((card) => {
+                      const extraChapters = Math.max(0, card.chapterLabels.length - 1);
+                      const fullMoveNum = Math.ceil(card.minPly / 2);
+                      return (
+                        <div
+                          key={card.key}
+                          className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 text-[12.5px]"
                         >
-                          Repasar
-                        </button>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className="font-semibold"
+                                style={{ color: card.volumeAccent }}
+                              >
+                                {card.volumeLabel}
+                              </span>
+                              <span className="text-[#4F5666]" aria-hidden="true">·</span>
+                              <span
+                                className="truncate text-[#ECEEF2]"
+                                title={card.chapterLabels.join(' · ')}
+                              >
+                                {card.chapterLabel}
+                              </span>
+                              {extraChapters > 0 && (
+                                <span
+                                  className="rounded bg-white/[0.07] px-1.5 py-0.5 text-[10.5px] font-medium text-[#A8B1C2]"
+                                  title={`Compartida en: ${card.chapterLabels.join(', ')}`}
+                                >
+                                  +{extraChapters} {extraChapters === 1 ? 'cap.' : 'caps.'}
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-[#7C8699]">
+                              <span className="text-[#C8D0DF]">{card.moveHintLabel}</span>
+                              <span>·</span>
+                              <span className="font-mono tabular-nums">Jug. {fullMoveNum}</span>
+                              <span>·</span>
+                              <span className={card.isNew ? 'text-[#A8C4EA]' : 'font-medium text-[#D8B779]'}>
+                                {formatDueShortBadge(card.sm2)}
+                              </span>
+                              {card.sm2 && !card.isNew && (
+                                <>
+                                  <span>·</span>
+                                  <span className="font-mono tabular-nums">
+                                    Int: {card.sm2.interval}d
+                                  </span>
+                                  <span>·</span>
+                                  <span className="font-mono tabular-nums">
+                                    EF: {card.sm2.easeFactor.toFixed(2)}
+                                  </span>
+                                  {(card.sm2.consecutiveLapses ?? 0) > 0 && (
+                                    <>
+                                      <span>·</span>
+                                      <span className="text-[#E5A780]">
+                                        {card.sm2.consecutiveLapses} lapso{card.sm2.consecutiveLapses === 1 ? '' : 's'}
+                                      </span>
+                                    </>
+                                  )}
+                                </>
+                              )}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => launchSm2Card(card)}
+                            className="shrink-0 rounded border border-[#C9A462]/40 bg-[#C9A462]/12 px-2.5 py-1 text-[11.5px] font-medium text-[#F4EBD7] hover:bg-[#C9A462]/22"
+                          >
+                            Repasar
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {sm2SubTab === 'critical' && (
+                  <div className="space-y-2">
+                    <p className="text-[12px] text-[#8F98AB]">
+                      Posiciones con 4 o más fallos consecutivos. Salen de la cola diaria para que puedas revisarlas con calma en Estudio.
+                    </p>
+                    {sm2CardStats.criticalCards.length === 0 ? (
+                      <div className="rounded-md border border-white/[0.06] bg-[#111419] px-4 py-4 text-center text-[12px] text-[#7C8699]">
+                        No hay tarjetas críticas detectadas.
                       </div>
-                    ))}
+                    ) : (
+                      <div className="divide-y divide-white/[0.06] overflow-hidden rounded-md border border-[#D98C5F]/30 bg-[#111419]">
+                        {sm2CardStats.criticalCards.map((card) => (
+                          <div
+                            key={card.key}
+                            className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-[12.5px]"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="rounded bg-[#D98C5F]/20 px-1.5 py-0.5 text-[10.5px] font-semibold text-[#F3B997]">
+                                  Crítica
+                                </span>
+                                <span className="truncate text-[#ECEEF2]">{card.chapterLabel}</span>
+                              </div>
+                              <p className="mt-0.5 text-[11px] text-[#8F98AB]">
+                                {card.moveHintLabel} · {card.sm2?.consecutiveLapses ?? 4} fallos consecutivos
+                              </p>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {onOpenInStudy && (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenInStudy(card.line, card.startNode)}
+                                  className="inline-flex items-center gap-1 rounded border border-white/[0.14] bg-[#161920] px-2.5 py-1 text-[11.5px] text-[#ECEEF2] hover:border-[#C9A462]/50"
+                                >
+                                  <BookOpen className="h-3 w-3" aria-hidden="true" />
+                                  Estudio
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => launchSm2Card(card)}
+                                className="rounded border border-[#D98C5F]/45 bg-[#D98C5F]/15 px-2.5 py-1 text-[11.5px] font-medium text-[#F3B997] hover:bg-[#D98C5F]/25"
+                              >
+                                Practicar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleClearCriticalFlag(card)}
+                                className="rounded border border-white/[0.1] px-2 py-1 text-[11px] text-[#8F98AB] hover:text-[#ECEEF2]"
+                              >
+                                Devolver a cola
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {sm2SubTab === 'suspended' && (
+                  <div className="space-y-2">
+                    <p className="text-[12px] text-[#8F98AB]">
+                      Posiciones marcadas como «Ya la sé / No preguntar más». Puedes reactivar cualquiera en cualquier momento.
+                    </p>
+                    {sm2CardStats.suspendedCards.length === 0 ? (
+                      <div className="rounded-md border border-white/[0.06] bg-[#111419] px-4 py-4 text-center text-[12px] text-[#7C8699]">
+                        No tienes posiciones suspendidas.
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-white/[0.06] overflow-hidden rounded-md border border-white/[0.08] bg-[#111419]">
+                        {sm2CardStats.suspendedCards.map((card) => (
+                          <div
+                            key={card.key}
+                            className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-[12.5px]"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <span className="truncate text-[#ECEEF2]">{card.chapterLabel}</span>
+                              <p className="mt-0.5 text-[11px] text-[#8F98AB]">
+                                {card.moveHintLabel} · Jug. {Math.ceil(card.minPly / 2)}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleSetCardSuspended(
+                                  {
+                                    key: card.key,
+                                    normalizedFen: card.normalizedFen,
+                                    side: card.side,
+                                    lineId: card.line.id,
+                                    lineIds: card.lineIds,
+                                    chapterLabels: card.chapterLabels,
+                                    minPly: card.minPly,
+                                  },
+                                  false
+                                )
+                              }
+                              className="rounded border border-[#5FB88A]/40 bg-[#5FB88A]/12 px-2.5 py-1 text-[11.5px] font-medium text-[#A9DFC1] hover:bg-[#5FB88A]/22"
+                            >
+                              Reactivar
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Wave Strategy & 3-segment Progress Bars per Chapter */}
+                {sm2CardStats.chapterProgress.length > 0 && (
+                  <div className="space-y-2.5 border-t border-white/[0.06] pt-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-[12.5px] font-semibold text-[#ECEEF2]">
+                        Progreso y oleadas por capítulo
+                      </h3>
+                      <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#8F98AB]">
+                        <span className="inline-flex items-center gap-1">
+                          <span className="h-2 w-2 rounded-sm bg-[#394150]" aria-hidden="true" />
+                          Por ver
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <span className="h-2 w-2 rounded-sm bg-[#C9A462]" aria-hidden="true" />
+                          Aprendiendo (&lt;14d)
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <span className="h-2 w-2 rounded-sm bg-[#5FB88A]" aria-hidden="true" />
+                          Consolidada (≥14d)
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="divide-y divide-white/[0.06] overflow-hidden rounded-md border border-white/[0.08] bg-[#111419]">
+                      {sm2CardStats.chapterProgress.map((ch) => {
+                        const activeTotal =
+                          ch.unseenCount + ch.learningCount + ch.consolidatedCount;
+                        const pctUnseen =
+                          activeTotal > 0 ? (ch.unseenCount / activeTotal) * 100 : 100;
+                        const pctLearning =
+                          activeTotal > 0 ? (ch.learningCount / activeTotal) * 100 : 0;
+                        const pctConsolidated =
+                          activeTotal > 0 ? (ch.consolidatedCount / activeTotal) * 100 : 0;
+                        return (
+                          <div key={ch.chapterKey} className="space-y-2 px-3.5 py-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="min-w-0 flex-1">
+                                <span
+                                  className="text-[11px] font-semibold"
+                                  style={{ color: ch.volumeAccent }}
+                                >
+                                  {ch.volumeLabel}
+                                </span>
+                                <span className="mx-1.5 text-[#4F5666]" aria-hidden="true">·</span>
+                                <span className="text-[12.5px] font-medium text-[#ECEEF2]">
+                                  {ch.chapterLabel}
+                                </span>
+                              </div>
+                              {onUpdateChapterWaveState && (
+                                <div
+                                  role="group"
+                                  aria-label={`Estado de ${ch.chapterLabel}`}
+                                  className="inline-flex items-center gap-0.5 rounded border border-white/[0.08] bg-[#0B0D11] p-0.5"
+                                >
+                                  {WAVE_STATE_OPTIONS.map((opt) => (
+                                    <button
+                                      key={opt.id}
+                                      type="button"
+                                      onClick={() =>
+                                        onUpdateChapterWaveState(ch.chapterKey, opt.id)
+                                      }
+                                      className={`rounded-[3px] border px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
+                                        ch.waveState === opt.id
+                                          ? opt.activeCls
+                                          : 'border-transparent text-[#7C8699] hover:text-[#D4D9E4]'
+                                      }`}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+
+                            {/* 3-segment bar */}
+                            <div className="flex h-2 w-full overflow-hidden rounded-full bg-[#1C212B]">
+                              {pctConsolidated > 0 && (
+                                <div
+                                  className="h-full bg-[#5FB88A] transition-all"
+                                  style={{ width: `${pctConsolidated}%` }}
+                                  title={`Consolidada: ${ch.consolidatedCount}`}
+                                />
+                              )}
+                              {pctLearning > 0 && (
+                                <div
+                                  className="h-full bg-[#C9A462] transition-all"
+                                  style={{ width: `${pctLearning}%` }}
+                                  title={`Aprendiendo: ${ch.learningCount}`}
+                                />
+                              )}
+                              {pctUnseen > 0 && (
+                                <div
+                                  className="h-full bg-[#394150] transition-all"
+                                  style={{ width: `${pctUnseen}%` }}
+                                  title={`Por ver: ${ch.unseenCount}`}
+                                />
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10.5px] tabular-nums text-[#8F98AB]">
+                              <span>Por ver: {ch.unseenCount}</span>
+                              <span className="text-[#D8B779]">
+                                Aprendiendo: {ch.learningCount}
+                              </span>
+                              <span className="text-[#8ED0AC]">
+                                Consolidada: {ch.consolidatedCount}
+                              </span>
+                              {ch.criticalCount > 0 && (
+                                <span className="text-[#F3B997]">
+                                  Críticas: {ch.criticalCount}
+                                </span>
+                              )}
+                              {ch.suspendedCount > 0 && (
+                                <span className="text-[#7C8699]">
+                                  Susp.: {ch.suspendedCount}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
               </div>
@@ -1790,14 +3066,7 @@ export function TrainView({
                   {weakPoints.length > 0 && (
                     <button
                       type="button"
-                      onClick={() => {
-                        const first = weakPoints[0];
-                        startSession(first.line, first.side, first.startNode?.id ?? null, 0, {
-                          practiceKind: 'weak',
-                          weakItem: first,
-                          weakIdx: 0,
-                        });
-                      }}
+                      onClick={() => launchWeakItem(weakPoints[0], 0)}
                       className="inline-flex items-center gap-2 rounded-md bg-[#D98C5F] px-4 py-2 text-[13px] font-semibold text-[#111317] hover:bg-[#E5A077]"
                     >
                       <Target className="h-4 w-4" aria-hidden="true" />
@@ -1822,7 +3091,21 @@ export function TrainView({
                               {item.volumeLabel}
                             </span>
                             <span className="text-[#4F5666]" aria-hidden="true">·</span>
-                            <span className="truncate text-[#ECEEF2]">{item.chapterLabel}</span>
+                            <span
+                              className="truncate text-[#ECEEF2]"
+                              title={item.chapterLabels.join(' · ')}
+                            >
+                              {item.chapterLabel}
+                            </span>
+                            {item.chapterLabels.length > 1 && (
+                              <span
+                                className="rounded bg-white/[0.07] px-1.5 py-0.5 text-[10.5px] font-medium text-[#A8B1C2]"
+                                title={`Compartida en: ${item.chapterLabels.join(', ')}`}
+                              >
+                                +{item.chapterLabels.length - 1}{' '}
+                                {item.chapterLabels.length - 1 === 1 ? 'cap.' : 'caps.'}
+                              </span>
+                            )}
                           </div>
                           <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[#8F98AB]">
                             <span>{item.moveHintLabel}</span>
@@ -1844,13 +3127,7 @@ export function TrainView({
                         </div>
                         <button
                           type="button"
-                          onClick={() =>
-                            startSession(item.line, item.side, item.startNode?.id ?? null, 0, {
-                              practiceKind: 'weak',
-                              weakItem: item,
-                              weakIdx: idx,
-                            })
-                          }
+                          onClick={() => launchWeakItem(item, idx)}
                           className="shrink-0 rounded border border-[#D98C5F]/40 bg-[#D98C5F]/12 px-2.5 py-1 text-[11.5px] font-medium text-[#F0B896] hover:bg-[#D98C5F]/22"
                         >
                           Entrenar
@@ -1944,6 +3221,30 @@ export function TrainView({
                 {playerSide === 'w' ? 'Blancas' : 'Negras'}
               </strong>
             </span>
+            {isCardSession && (
+              <>
+                <span className="text-[#4F5666]" aria-hidden="true">·</span>
+                <span className="inline-flex items-center gap-1 font-mono text-[11.5px] text-[#C9A462]">
+                  {isFullLineCardSession ? (
+                    <>
+                      Línea completa
+                      {activeTargetMoveNumber ? ` · Obj. jug. ${activeTargetMoveNumber}` : ''}
+                    </>
+                  ) : (
+                    <>
+                      Tabiya
+                      {activeTargetMoveNumber ? ` · Jug. ${activeTargetMoveNumber}` : ''}
+                    </>
+                  )}
+                </span>
+                {isCurrentlyAtTargetPosition && (
+                  <span className="inline-flex items-center gap-1 rounded border border-[#C9A462]/55 bg-[#C9A462]/18 px-1.5 py-0.5 text-[10.5px] font-semibold text-[#F4EBD7]">
+                    <Target className="h-3 w-3" aria-hidden="true" />
+                    Posición objetivo
+                  </span>
+                )}
+              </>
+            )}
             {isRandomSession && randomProgress.total > 0 && (
               <>
                 <span className="text-[#4F5666]" aria-hidden="true">·</span>
@@ -1958,16 +3259,20 @@ export function TrainView({
           </span>
           <span className="text-[12px] text-[#7C8699]">
             {isWaitingForOpponent ? (
-              <>
-                <kbd className="rounded border border-white/[0.14] bg-[#161920] px-1.5 py-0.5 font-mono text-[10.5px] text-[#C8D0DF]">
-                  →
-                </kbd>{' '}
-                /{' '}
-                <kbd className="rounded border border-white/[0.14] bg-[#161920] px-1.5 py-0.5 font-mono text-[10.5px] text-[#C8D0DF]">
-                  Espacio
-                </kbd>{' '}
-                siguiente jugada
-              </>
+              isAutoOpponentMode ? (
+                <span className="text-[#C9A462]">Respondiendo el rival…</span>
+              ) : (
+                <>
+                  <kbd className="rounded border border-white/[0.14] bg-[#161920] px-1.5 py-0.5 font-mono text-[10.5px] text-[#C8D0DF]">
+                    →
+                  </kbd>{' '}
+                  /{' '}
+                  <kbd className="rounded border border-white/[0.14] bg-[#161920] px-1.5 py-0.5 font-mono text-[10.5px] text-[#C8D0DF]">
+                    Espacio
+                  </kbd>{' '}
+                  siguiente jugada
+                </>
+              )
             ) : isComplete && isRandomSession ? (
               <>
                 <kbd className="rounded border border-white/[0.14] bg-[#161920] px-1.5 py-0.5 font-mono text-[10.5px] text-[#C8D0DF]">
@@ -2047,14 +3352,87 @@ export function TrainView({
           )}
         </div>
 
-        {/* Played moves so far (strictly past moves only) */}
+        {/* Played moves so far (strictly past moves only, highlighting target move once reached) */}
         <div className="w-full max-w-[660px] rounded-md border border-white/[0.08] bg-[#15181E] px-3.5 py-2.5">
-          <p className="mb-1 text-[11px] font-medium text-[#7C8699]">
-            Jugadas realizadas
-          </p>
-          <p className="font-mono text-[12px] leading-relaxed text-[#D4D9E4]">
-            {playedMovesFormatted || 'Posición inicial — mueve una pieza para empezar.'}
-          </p>
+          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <span className="font-medium text-[#7C8699]">Jugadas realizadas</span>
+            {isCardSession && activeTargetMoveNumber !== null && (
+              <span
+                className={`inline-flex items-center gap-1 font-mono tabular-nums ${
+                  targetMoveAlreadyPlayed || isCurrentlyAtTargetPosition
+                    ? 'text-[#F4EBD7]'
+                    : 'text-[#C9A462]/90'
+                }`}
+              >
+                <Target className="h-3 w-3 text-[#C9A462]" aria-hidden="true" />
+                {targetMoveAlreadyPlayed
+                  ? `Objetivo (jug. ${activeTargetMoveNumber})`
+                  : isCurrentlyAtTargetPosition
+                    ? `Ahora: objetivo jug. ${activeTargetMoveNumber}`
+                    : `Objetivo pendiente: jug. ${activeTargetMoveNumber}`}
+              </span>
+            )}
+          </div>
+          {playedMoveTokens.length === 0 ? (
+            <p className="font-mono text-[12px] leading-relaxed text-[#8F98AB]">
+              {isWaitingForOpponent && isAutoOpponentMode
+                ? 'Iniciando línea desde la jugada 1…'
+                : 'Posición inicial — mueve una pieza para empezar.'}
+            </p>
+          ) : (
+            <div className="flex flex-wrap items-center gap-1 font-mono text-[12px] leading-relaxed">
+              {playedMoveTokens.map((tok) => {
+                const dotCls =
+                  tok.outcome === 'pass'
+                    ? 'bg-[#5FB88A]'
+                    : tok.outcome === 'hint'
+                      ? 'bg-[#C9A462]'
+                      : tok.outcome === 'fail'
+                        ? 'bg-[#D98C5F]'
+                        : '';
+                return (
+                  <span
+                    key={tok.id}
+                    title={
+                      tok.isTargetMove
+                        ? 'Jugada objetivo de esta tarjeta SM-2'
+                        : tok.outcome === 'pass'
+                          ? 'Acertada a la primera'
+                          : tok.outcome === 'hint'
+                            ? 'Resuelta con pista'
+                            : tok.outcome === 'fail'
+                              ? 'Fallada antes de acertar'
+                              : undefined
+                    }
+                    className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 ${
+                      tok.isTargetMove
+                        ? 'border border-[#C9A462]/70 bg-[#C9A462]/20 font-semibold text-[#F4EBD7]'
+                        : tok.isPlayerMove
+                          ? 'bg-white/[0.04] text-[#ECEEF2]'
+                          : 'text-[#9BA3B4]'
+                    }`}
+                  >
+                    {tok.isTargetMove && (
+                      <Target className="h-3 w-3 shrink-0 text-[#C9A462]" aria-hidden="true" />
+                    )}
+                    <span>{tok.label}</span>
+                    {isFullLineCardSession && tok.isPlayerMove && dotCls && (
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${dotCls}`}
+                        aria-hidden="true"
+                      />
+                    )}
+                  </span>
+                );
+              })}
+              {isCurrentlyAtTargetPosition && (
+                <span className="inline-flex items-center gap-1 rounded border border-dashed border-[#C9A462]/65 bg-[#C9A462]/10 px-1.5 py-0.5 text-[11px] text-[#F4EBD7]">
+                  <Target className="h-3 w-3 text-[#C9A462]" aria-hidden="true" />
+                  Tu jugada objetivo
+                </span>
+              )}
+            </div>
+          )}
         </div>
       </section>
 
@@ -2205,6 +3583,30 @@ export function TrainView({
                 </div>
               )}
 
+              {evaluatedSummary && isFullLineCardSession && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#C9A462]/25 bg-[#C9A462]/[0.06] px-3 py-2 text-[11.5px] text-[#E8D2A7]">
+                  <span>
+                    SM-2 actualizado: <strong className="font-mono">{evaluatedSummary.total}</strong>{' '}
+                    {evaluatedSummary.total === 1 ? 'posición' : 'posiciones'}
+                  </span>
+                  <span className="font-mono text-[11px] tabular-nums text-[#C8D0DF]">
+                    <span className="text-[#8ED0AC]">{evaluatedSummary.passed} bien</span>
+                    {evaluatedSummary.hinted > 0 && (
+                      <>
+                        {' · '}
+                        <span className="text-[#E8D2A7]">{evaluatedSummary.hinted} pista</span>
+                      </>
+                    )}
+                    {evaluatedSummary.failed > 0 && (
+                      <>
+                        {' · '}
+                        <span className="text-[#E5A780]">{evaluatedSummary.failed} fallo</span>
+                      </>
+                    )}
+                  </span>
+                </div>
+              )}
+
               {lastSm2Saved && (
                 <div className="space-y-2 rounded-md border border-white/[0.1] bg-[#0F1115]/70 p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
@@ -2240,22 +3642,28 @@ export function TrainView({
               )}
 
               <div className="flex flex-col gap-2 pt-1">
-                {activePracticeKind === 'sm2' && sm2DueLines.length > 0 && (
+                {activePracticeKind === 'sm2' && sm2DueCards.length > 0 && (
                   <button
                     type="button"
                     onClick={() => {
                       const next =
-                        sm2DueLines.find((d) => d.entry.line.id !== activeLine.id) ??
-                        sm2DueLines[0];
-                      startSession(next.entry.line, playerSide, null, 0, {
-                        practiceKind: 'sm2',
-                      });
+                        sm2DueCards.find((c) => c.key !== activeSm2Card?.key) ??
+                        sm2DueCards[0];
+                      launchSm2Card(next);
                     }}
                     className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#C9A462] px-3 py-2 text-[12.5px] font-semibold text-[#111317] hover:bg-[#D8B779]"
                   >
                     <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
-                    Siguiente repaso SM-2 ({sm2DueLines.length})
+                    Siguiente tarjeta SM-2 ({sm2DueCards.length})
                   </button>
+                )}
+                {activePracticeKind === 'sm2' && sm2DueCards.length === 0 && (
+                  <div className="rounded-md border border-[#5FB88A]/35 bg-[#5FB88A]/10 px-3 py-2 text-center text-[12px] text-[#B8D8C6]">
+                    {sm2CardStats.totalDueReviewsBeforeCap > 0 ||
+                    sm2CardStats.totalNewEligibleBeforeCap > 0
+                      ? '¡Meta diaria alcanzada! El resto queda para mañana sin penalización.'
+                      : '¡Al día! No quedan tarjetas pendientes hoy.'}
+                  </div>
                 )}
                 {activePracticeKind === 'weak' && weakPoints.length > 0 && (
                   <button
@@ -2263,11 +3671,7 @@ export function TrainView({
                     onClick={() => {
                       const nextIdx = (weakQueueIndex + 1) % weakPoints.length;
                       const next = weakPoints[nextIdx];
-                      startSession(next.line, next.side, next.startNode?.id ?? null, 0, {
-                        practiceKind: 'weak',
-                        weakItem: next,
-                        weakIdx: nextIdx,
-                      });
+                      launchWeakItem(next, nextIdx);
                     }}
                     className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#D98C5F] px-3 py-2 text-[12.5px] font-semibold text-[#111317] hover:bg-[#E5A077]"
                   >
@@ -2344,8 +3748,8 @@ export function TrainView({
                 </div>
               )}
 
-              {/* Manual Opponent Advance Button (gives the user time to read comments & pick any subvariation) */}
-              {isWaitingForOpponent && (
+              {/* Opponent Advance (automatic in full-line card mode, manual otherwise) */}
+              {isWaitingForOpponent && !isAutoOpponentMode && (
                 <div className="space-y-2">
                   <button
                     type="button"
@@ -2428,6 +3832,14 @@ export function TrainView({
                 >
                   <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                   Repetir línea
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSuspendCurrentPosition}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-white/[0.08] bg-[#111419] px-3 py-1.5 text-[11.5px] text-[#8F98AB] transition-colors hover:border-white/[0.2] hover:text-[#ECEEF2]"
+                >
+                  <Ban className="h-3 w-3" aria-hidden="true" />
+                  Ya la sé / No preguntar más
                 </button>
                 <button
                   type="button"
