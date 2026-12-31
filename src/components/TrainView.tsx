@@ -5,10 +5,12 @@ import {
   AlertCircle,
   AlertTriangle,
   Ban,
+  BarChart3,
   BookOpen,
   CalendarClock,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   Dumbbell,
   Eye,
@@ -16,8 +18,10 @@ import {
   Play,
   RotateCcw,
   Shuffle,
+  SlidersHorizontal,
   Star,
   Target,
+  Zap,
 } from 'lucide-react';
 import type {
   BoardThemeId,
@@ -123,7 +127,7 @@ interface EvaluatedPositionEntry {
   hadHint: boolean;
 }
 
-const MAX_BRANCHES_PER_LINE = 1000;
+const MAX_BRANCHES_PER_LINE = 5000;
 const TRAIN_MAX_MOVES_STORAGE_KEY = 'english_opening_train_max_moves_v1';
 const TRAIN_DAILY_CAPS_STORAGE_KEY = 'english_opening_train_daily_caps_v1';
 const TRAIN_DAILY_USAGE_STORAGE_KEY = 'english_opening_train_daily_usage_v1';
@@ -346,6 +350,18 @@ function collectVariationBranches(line: ImportedLine): VariationBranch[] {
 }
 
 /**
+ * Unbiased Fisher-Yates shuffle returning a new array copy.
+ */
+function shuffleFisherYates<T>(items: T[]): T[] {
+  const arr = items.slice();
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+/**
  * Picks an unseen branch with equal weight at every fork (prioritizing sibling
  * moves that have been practiced the fewest times so far). This prevents a
  * branch with 30 deep sub-lines from drowning out a 1-line subvariation like a5.
@@ -490,17 +506,15 @@ export function TrainView({
   const [maxTrainingMoves, setMaxTrainingMoves] = useState<number>(loadSavedMaxTrainingMoves);
   const [dailyCaps, setDailyCaps] = useState(loadSavedDailyCaps);
   const [dailyUsage, setDailyUsage] = useState<Sm2DailyUsage>(loadTodayUsage);
+  const [mainTab, setMainTab] = useState<'train' | 'progress'>('train');
   const [sm2SubTab, setSm2SubTab] = useState<'queue' | 'critical' | 'suspended'>('queue');
-  const [trainSessionMode, setTrainSessionMode] =
-    useState<TrainSm2SessionMode>(loadSavedSm2SessionMode);
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(TRAIN_SM2_SESSION_MODE_KEY, trainSessionMode);
-    } catch {
-      // ignore storage errors
-    }
-  }, [trainSessionMode]);
+  const [onlyDueReviews, setOnlyDueReviews] = useState<boolean>(false);
+  const [sm2ShortCap, setSm2ShortCap] = useState<number | null>(null);
+  const [sm2ShortCompletedCount, setSm2ShortCompletedCount] = useState<number>(0);
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
+  const [sm2ManageOpen, setSm2ManageOpen] = useState<boolean>(false);
+  const [historySort, setHistorySort] = useState<'recent' | 'worst'>('recent');
+  const trainSessionMode: TrainSm2SessionMode = 'full_line';
 
   useEffect(() => {
     try {
@@ -580,6 +594,9 @@ export function TrainView({
   const randomMovePickCountsRef = useRef<Map<string, number>>(new Map());
   const lastRandomBranchKeyRef = useRef<string | null>(null);
   const activeRandomBranchRef = useRef<VariationBranch | null>(null);
+  const randomDeckRef = useRef<VariationBranch[]>([]);
+  const randomDeckCursorRef = useRef<number>(0);
+  const sm2ShortSeenKeysRef = useRef<Set<string>>(new Set());
 
   const clearTimers = useCallback(() => {
     if (flashTimerRef.current !== null) {
@@ -654,25 +671,26 @@ export function TrainView({
       chapterKey: entry.chapterKey,
       chapterLabel: entry.chapterLabel,
     });
+    const allInputs = searchIndex.lines.map(toInput);
     return buildSm2PositionCards({
-      poolEntries: activePoolLines.map(toInput),
-      allEntries: searchIndex.lines.map(toInput),
+      poolEntries: allInputs,
+      allEntries: allInputs,
       sm2Records,
       chapterStates: chapterTrainingStates,
       playerSide,
       maxPly: maxTrainingPlies,
-      dailyNewLimit: dailyCaps.newPerDay,
+      dailyNewLimit: onlyDueReviews ? 0 : dailyCaps.newPerDay,
       dailyReviewLimit: dailyCaps.reviewsPerDay,
       newDoneToday: activeNewDone,
       reviewsDoneToday: activeReviewsDone,
     });
   }, [
-    activePoolLines,
     searchIndex.lines,
     sm2Records,
     chapterTrainingStates,
     playerSide,
     maxTrainingPlies,
+    onlyDueReviews,
     dailyCaps,
     dailyUsage,
   ]);
@@ -703,31 +721,72 @@ export function TrainView({
     return map;
   }, [sm2DueCards]);
 
-  const weakPoints = useMemo(
-    () =>
-      buildWeakPointsList({
-        lines,
-        sm2Records,
-        myGames,
-        repertoireIndex,
-        volumeFilterId: selectedVolumeId,
-        chapterFilterKey: selectedChapterKey,
-        lineIdsFilter: effectiveSelectedIds,
-        sideFilter: playerSide,
-        maxPly: maxTrainingPlies,
-      }),
-    [
+  const weakPoints = useMemo(() => {
+    const rawWeak = buildWeakPointsList({
       lines,
       sm2Records,
       myGames,
       repertoireIndex,
-      selectedVolumeId,
-      selectedChapterKey,
-      effectiveSelectedIds,
-      playerSide,
-      maxTrainingPlies,
-    ]
-  );
+      volumeFilterId: 'all',
+      chapterFilterKey: 'all',
+      lineIdsFilter: undefined,
+      sideFilter: 'all',
+      maxPly: null,
+    });
+
+    const parseFailMs = (item: WeakPointItem): number => {
+      const raw = item.sm2?.lastFailedAt || item.sm2?.updatedAt || '';
+      const ms = Date.parse(raw);
+      return Number.isFinite(ms) ? ms : 0;
+    };
+
+    const byLineId = new Map<
+      string,
+      WeakPointItem & { maxSingleFail: number; latestFailedMs: number }
+    >();
+    for (const item of rawWeak) {
+      if (item.failCount <= 0) continue;
+      const lineId = item.line.id;
+      const itemMs = parseFailMs(item);
+      const existing = byLineId.get(lineId);
+      if (!existing) {
+        byLineId.set(lineId, {
+          ...item,
+          key: lineId,
+          maxSingleFail: item.failCount,
+          latestFailedMs: itemMs,
+        });
+      } else {
+        existing.failCount += item.failCount;
+        existing.gameDeviationCount += item.gameDeviationCount;
+        existing.fromTraining = existing.fromTraining || item.fromTraining;
+        existing.fromMyGames = existing.fromMyGames || item.fromMyGames;
+        existing.chapterLabels = Array.from(
+          new Set([...existing.chapterLabels, ...item.chapterLabels])
+        );
+        if (itemMs > existing.latestFailedMs) {
+          existing.latestFailedMs = itemMs;
+        }
+        if (item.failCount > existing.maxSingleFail) {
+          existing.maxSingleFail = item.failCount;
+          existing.startNode = item.startNode;
+          existing.moveHintLabel = item.moveHintLabel;
+          existing.side = item.side;
+        }
+      }
+    }
+
+    return Array.from(byLineId.values())
+      .filter((item) => item.failCount >= 4)
+      .sort((a, b) => {
+        if (b.latestFailedMs !== a.latestFailedMs) {
+          return b.latestFailedMs - a.latestFailedMs;
+        }
+        const chCmp = a.chapterLabel.localeCompare(b.chapterLabel, 'es');
+        if (chCmp !== 0) return chCmp;
+        return a.line.title.localeCompare(b.line.title, 'es');
+      });
+  }, [lines, sm2Records, myGames, repertoireIndex]);
 
   const isSingleLineSelected = selectedLineIds.size === 1;
   const isRandomModeSelected = !isSingleLineSelected;
@@ -751,11 +810,13 @@ export function TrainView({
     [selectedVolumeId, selectedChapterKey, selectedIdsSignature, availableBranches.length]
   );
 
-  // Reset seen random branches and fork counters when the selected scope or line subset changes
+  // Reset seen random branches, Fisher-Yates deck, and fork counters when scope changes
   useEffect(() => {
     seenRandomBranchKeysRef.current.clear();
     randomMovePickCountsRef.current.clear();
     lastRandomBranchKeyRef.current = null;
+    randomDeckRef.current = [];
+    randomDeckCursorRef.current = 0;
     setRandomProgress({ done: 0, total: availableBranches.length });
   }, [poolFilterKey, availableBranches.length]);
 
@@ -782,6 +843,20 @@ export function TrainView({
     setSelectedLineIds(new Set(availableLines.map((e) => e.line.id)));
     setStartPlyOffset(0);
   }, [availableLines]);
+
+  const under90LineIds = useMemo(() => {
+    return availableLines
+      .filter((entry) => {
+        const p = trainingProgress[`${entry.line.id}:${playerSide}`];
+        return !p || p.bestAccuracy < 90;
+      })
+      .map((entry) => entry.line.id);
+  }, [availableLines, trainingProgress, playerSide]);
+
+  const selectUnder90Lines = useCallback(() => {
+    setSelectedLineIds(new Set(under90LineIds));
+    setStartPlyOffset(0);
+  }, [under90LineIds]);
 
   const clearLineSelection = useCallback(() => {
     setSelectedLineIds(new Set());
@@ -998,22 +1073,24 @@ export function TrainView({
     (side: 'w' | 'b') => {
       if (availableBranches.length === 0) return;
       const seen = seenRandomBranchKeysRef.current;
-      const moveCounts = randomMovePickCountsRef.current;
-      let candidates = availableBranches.filter((b) => !seen.has(b.key));
-      if (candidates.length === 0) {
+
+      // Refill deck using Fisher-Yates once all branches in the pool have been visited
+      if (
+        randomDeckRef.current.length === 0 ||
+        randomDeckCursorRef.current >= randomDeckRef.current.length
+      ) {
         seen.clear();
-        moveCounts.clear();
-        candidates =
-          availableBranches.length > 1
-            ? availableBranches.filter((b) => b.key !== lastRandomBranchKeyRef.current)
-            : availableBranches;
+        const nextDeck = shuffleFisherYates(availableBranches);
+        if (nextDeck.length > 1 && nextDeck[0].key === lastRandomBranchKeyRef.current) {
+          const swapIdx = 1 + Math.floor(Math.random() * (nextDeck.length - 1));
+          [nextDeck[0], nextDeck[swapIdx]] = [nextDeck[swapIdx], nextDeck[0]];
+        }
+        randomDeckRef.current = nextDeck;
+        randomDeckCursorRef.current = 0;
       }
-      const picked = pickBalancedBranch(candidates, moveCounts);
+
+      const picked = randomDeckRef.current[randomDeckCursorRef.current++];
       seen.add(picked.key);
-      for (const n of picked.nodes) {
-        const moveKey = `${picked.line.id}:${n.parentId ?? 'root'}:${n.uci}`;
-        moveCounts.set(moveKey, (moveCounts.get(moveKey) ?? 0) + 1);
-      }
       lastRandomBranchKeyRef.current = picked.key;
       activeRandomBranchRef.current = picked;
       setRandomProgress({ done: seen.size, total: availableBranches.length });
@@ -1023,6 +1100,42 @@ export function TrainView({
       });
     },
     [availableBranches, startSession]
+  );
+
+  const startSm2Queue = useCallback(
+    (cards: Sm2PositionCardItem[], shortCap: number | null) => {
+      if (cards.length === 0) return;
+      const seen = new Set<string>([cards[0].key]);
+      sm2ShortSeenKeysRef.current = seen;
+      setSm2ShortCap(shortCap);
+      setSm2ShortCompletedCount(1);
+      launchSm2Card(cards[0]);
+    },
+    [launchSm2Card]
+  );
+
+  const handleLaunchChapterSm2 = useCallback(
+    (chapterKey: string) => {
+      const chDueCards = sm2DueCards.filter(
+        (c) => c.chapterKey === chapterKey || c.chapterKeys.includes(chapterKey)
+      );
+      if (chDueCards.length > 0) {
+        startSm2Queue(chDueCards, null);
+        return;
+      }
+      const fallbackCard = sm2CardStats.allCards.find(
+        (c) =>
+          !c.isSuspended &&
+          (c.chapterKey === chapterKey || c.chapterKeys.includes(chapterKey))
+      );
+      if (fallbackCard) {
+        startSm2Queue([fallbackCard], null);
+        return;
+      }
+      setPracticeMode('sm2');
+      setMainTab('train');
+    },
+    [sm2DueCards, sm2CardStats.allCards, startSm2Queue]
   );
 
   // Handle direct launch from SearchView / HomeView ("Entrenar" button)
@@ -2123,52 +2236,74 @@ export function TrainView({
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2.5">
-              {/* Toggle: Línea completa (default) vs Solo posición */}
-              <div
-                role="group"
-                aria-label="Modo de sesión SM-2"
-                className="inline-flex shrink-0 items-center rounded-md border border-white/[0.12] bg-[#0F1115] p-0.5"
+            {todayPick && (
+              <button
+                type="button"
+                onClick={() => startSession(todayPick.line, todayPick.side, null, 0)}
+                className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-md bg-[#C9A462] px-4 py-2.5 text-[13px] font-semibold text-[#111317] transition-colors hover:bg-[#D8B779] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C9A462]/80"
               >
-                <button
-                  type="button"
-                  aria-pressed={trainSessionMode === 'full_line'}
-                  onClick={() => setTrainSessionMode('full_line')}
-                  className={`whitespace-nowrap rounded-[4px] px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
-                    trainSessionMode === 'full_line'
-                      ? 'bg-[#C9A462]/20 text-[#F4EBD7]'
-                      : 'text-[#8F98AB] hover:text-[#ECEEF2]'
-                  }`}
-                >
-                  Línea completa
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={trainSessionMode === 'position'}
-                  onClick={() => setTrainSessionMode('position')}
-                  className={`whitespace-nowrap rounded-[4px] px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
-                    trainSessionMode === 'position'
-                      ? 'bg-[#C9A462]/20 text-[#F4EBD7]'
-                      : 'text-[#8F98AB] hover:text-[#ECEEF2]'
-                  }`}
-                >
-                  Solo posición
-                </button>
-              </div>
-
-              {todayPick && (
-                <button
-                  type="button"
-                  onClick={() => startSession(todayPick.line, todayPick.side, null, 0)}
-                  className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-md bg-[#C9A462] px-4 py-2.5 text-[13px] font-semibold text-[#111317] transition-colors hover:bg-[#D8B779] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C9A462]/80"
-                >
-                  <CalendarClock className="h-4 w-4" aria-hidden="true" />
-                  <span>Repasar hoy</span>
-                </button>
-              )}
-            </div>
+                <CalendarClock className="h-4 w-4" aria-hidden="true" />
+                <span>Repasar hoy</span>
+              </button>
+            )}
           </div>
 
+          {/* Primary tabs: Entrenar | Progreso e historial */}
+          <div
+            role="tablist"
+            aria-label="Vistas del módulo de entrenamiento"
+            className="flex w-full items-center gap-1 border-b border-white/[0.08]"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mainTab === 'train'}
+              onClick={() => setMainTab('train')}
+              className={`relative inline-flex items-center gap-2 whitespace-nowrap px-4 py-2.5 text-[13.5px] font-semibold transition-colors ${
+                mainTab === 'train'
+                  ? 'text-[#F4EBD7]'
+                  : 'text-[#8F98AB] hover:text-[#ECEEF2]'
+              }`}
+            >
+              <Dumbbell className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>Entrenar</span>
+              {mainTab === 'train' && (
+                <span
+                  aria-hidden="true"
+                  className="absolute inset-x-0 bottom-0 h-[2px] bg-[#C9A462]"
+                />
+              )}
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mainTab === 'progress'}
+              onClick={() => setMainTab('progress')}
+              className={`relative inline-flex items-center gap-2 whitespace-nowrap px-4 py-2.5 text-[13.5px] font-semibold transition-colors ${
+                mainTab === 'progress'
+                  ? 'text-[#F4EBD7]'
+                  : 'text-[#8F98AB] hover:text-[#ECEEF2]'
+              }`}
+            >
+              <BarChart3 className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>Progreso e historial</span>
+              {Object.keys(trainingProgress).length > 0 && (
+                <span className="rounded bg-white/[0.07] px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-[#9BA3B4]">
+                  {Object.keys(trainingProgress).length}
+                </span>
+              )}
+              {mainTab === 'progress' && (
+                <span
+                  aria-hidden="true"
+                  className="absolute inset-x-0 bottom-0 h-[2px] bg-[#C9A462]"
+                />
+              )}
+            </button>
+          </div>
+
+          {mainTab === 'train' && (
+          <>
           {/* Training Mode Selector: Repaso normal | Repetición espaciada (SM-2) | Puntos débiles */}
           <div
             role="tablist"
@@ -2248,7 +2383,193 @@ export function TrainView({
             </button>
           </div>
 
-          <section className="space-y-5 rounded-lg border border-white/[0.08] bg-[#15181E] p-5 lg:p-6">
+          <section className="space-y-4 rounded-lg border border-white/[0.08] bg-[#15181E] p-5 lg:p-6">
+            {/* Always-visible top action bar with pool/line summary and primary Start CTA */}
+            {practiceMode === 'normal' && isRandomModeSelected && availableBranches.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-4">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-[#9BA3B4]">
+                  <Shuffle className="h-3.5 w-3.5 text-[#C9A462]" aria-hidden="true" />
+                  <span className="font-medium text-[#ECEEF2]">
+                    {selectedLineIds.size > 1
+                      ? `${selectedLineIds.size} líneas seleccionadas`
+                      : 'Modo aleatorio'}
+                  </span>
+                  <span className="text-[#4F5666]" aria-hidden="true">·</span>
+                  <span>
+                    {availableBranches.length}{' '}
+                    {availableBranches.length === 1
+                      ? 'variante / subvariante en el pool'
+                      : 'variantes / subvariantes en el pool'}
+                  </span>
+                  <span className="text-[#4F5666]" aria-hidden="true">·</span>
+                  <span>
+                    {randomProgress.done > 0 && randomProgress.done < availableBranches.length
+                      ? `Barajado aleatorio (${randomProgress.done}/${availableBranches.length} vistas)`
+                      : 'Barajado aleatorio (Fisher-Yates) sin repetir'}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => startRandomSession(playerSide)}
+                  className="inline-flex shrink-0 items-center gap-2 rounded-md bg-[#C9A462] px-4 py-2 text-[13px] font-semibold text-[#111317] transition-colors hover:bg-[#D8B779]"
+                >
+                  <Shuffle className="h-4 w-4" aria-hidden="true" />
+                  {selectedLineIds.size > 1
+                    ? `Entrenar selección (${selectedLineIds.size})`
+                    : 'Comenzar aleatorio'}
+                </button>
+              </div>
+            )}
+
+            {practiceMode === 'normal' && !isRandomModeSelected && chosenLineEntry && (
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-4">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-[#9BA3B4]">
+                  <span
+                    className="font-semibold"
+                    style={{ color: chosenLineEntry.volumeAccent }}
+                  >
+                    {chosenLineEntry.volumeLabel}
+                  </span>
+                  <span className="text-[#4F5666]" aria-hidden="true">·</span>
+                  <span>{chosenLineEntry.line.stats.totalMoves} jugadas</span>
+                  <span className="text-[#4F5666]" aria-hidden="true">·</span>
+                  <span className={getMasteryMeta(lineMeta[chosenLineEntry.line.id]?.mastery).textClass}>
+                    {getMasteryMeta(lineMeta[chosenLineEntry.line.id]?.mastery).label}
+                  </span>
+                  {lineMeta[chosenLineEntry.line.id]?.favorite && (
+                    <Star
+                      className="h-3.5 w-3.5 fill-[#C9A462] text-[#C9A462]"
+                      aria-label="Favorita"
+                    />
+                  )}
+                  {selectedProgress && (
+                    <>
+                      <span className="text-[#4F5666]" aria-hidden="true">·</span>
+                      <span className="text-[#8ED0AC]">
+                        Mejor: {selectedProgress.bestAccuracy}%
+                      </span>
+                      <span className="text-[#4F5666]" aria-hidden="true">·</span>
+                      <span>
+                        Último repaso: {formatPracticeDate(selectedProgress.lastPracticedAt)}
+                      </span>
+                    </>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {availableBranches.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => startRandomSession(playerSide)}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.14] bg-[#161920] px-3 py-2 text-[12.5px] font-medium text-[#ECEEF2] transition-colors hover:border-[#C9A462]/50 hover:text-[#F4EBD7]"
+                    >
+                      <Shuffle className="h-3.5 w-3.5 text-[#C9A462]" aria-hidden="true" />
+                      Rotar ramas ({availableBranches.length})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      startSession(chosenLineEntry.line, playerSide, null, startPlyOffset)
+                    }
+                    className="inline-flex shrink-0 items-center gap-2 rounded-md bg-[#C9A462] px-4 py-2 text-[13px] font-semibold text-[#111317] transition-colors hover:bg-[#D8B779]"
+                  >
+                    <Play className="h-4 w-4" aria-hidden="true" />
+                    Comenzar entrenamiento
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {practiceMode === 'sm2' && (
+              <div className="flex flex-col items-center justify-center rounded-lg border border-white/[0.08] bg-[#111419] px-5 py-8 text-center">
+                {sm2DueCards.length === 0 ? (
+                  <div className="space-y-1.5">
+                    <p className="font-serif text-[26px] font-semibold tracking-tight text-[#9ED8B9]">
+                      {sm2CardStats.totalDueReviewsBeforeCap > 0 ||
+                      sm2CardStats.totalNewEligibleBeforeCap > 0
+                        ? '¡Meta diaria completada!'
+                        : '¡Todo al día hoy!'}
+                    </p>
+                    <p className="text-[13px] text-[#8F98AB]">
+                      {sm2CardStats.totalDueReviewsBeforeCap > 0 ||
+                      sm2CardStats.totalNewEligibleBeforeCap > 0
+                        ? 'El resto queda guardado para mañana sin penalización.'
+                        : 'No quedan tarjetas pendientes en tus capítulos activos.'}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <p className="font-serif text-[32px] font-semibold leading-tight tracking-tight text-[#ECEEF2] sm:text-[36px]">
+                      <span className="font-mono tabular-nums text-[#E8C98A]">
+                        {sm2DueCards.length}
+                      </span>{' '}
+                      {sm2DueCards.length === 1 ? 'tarjeta para hoy' : 'tarjetas para hoy'}
+                    </p>
+                    <p className="text-[13.5px] text-[#8F98AB]">
+                      {sm2CardStats.dueReviewCards.length}{' '}
+                      {sm2CardStats.dueReviewCards.length === 1 ? 'repaso' : 'repasos'}
+                      {!onlyDueReviews && (
+                        <>
+                          {' '}· {sm2CardStats.dueNewCards.length}{' '}
+                          {sm2CardStats.dueNewCards.length === 1 ? 'nueva' : 'nuevas'}
+                        </>
+                      )}
+                    </p>
+                  </div>
+                )}
+
+                {sm2DueCards.length > 0 && (
+                  <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => startSm2Queue(sm2DueCards, null)}
+                      className="inline-flex shrink-0 items-center gap-2 rounded-md bg-[#C9A462] px-5 py-2.5 text-[13.5px] font-semibold text-[#111317] transition-colors hover:bg-[#D8B779]"
+                    >
+                      <CalendarClock className="h-4 w-4" aria-hidden="true" />
+                      Empezar repaso SM-2
+                    </button>
+                    {sm2DueCards.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => startSm2Queue(sm2DueCards, Math.min(10, sm2DueCards.length))}
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-[#C9A462]/45 bg-[#C9A462]/12 px-4 py-2.5 text-[13px] font-semibold text-[#F4EBD7] transition-colors hover:bg-[#C9A462]/22"
+                      >
+                        <Zap className="h-3.5 w-3.5 text-[#E8C98A]" aria-hidden="true" />
+                        Sesión corta ({Math.min(10, sm2DueCards.length)})
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div className="mt-5">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={onlyDueReviews}
+                    onClick={() => setOnlyDueReviews((v) => !v)}
+                    className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-[11.5px] font-medium transition-colors ${
+                      onlyDueReviews
+                        ? 'border-[#C9A462]/55 bg-[#C9A462]/16 text-[#F4EBD7]'
+                        : 'border-white/[0.1] bg-[#0F1115] text-[#9BA3B4] hover:border-white/[0.2] hover:text-[#ECEEF2]'
+                    }`}
+                  >
+                    <span
+                      className={`inline-flex h-3.5 w-6 items-center rounded-full p-0.5 transition-colors ${
+                        onlyDueReviews ? 'justify-end bg-[#C9A462]' : 'justify-start bg-white/[0.16]'
+                      }`}
+                      aria-hidden="true"
+                    >
+                      <span className="h-2.5 w-2.5 rounded-full bg-[#111317]" />
+                    </span>
+                    <span className="whitespace-nowrap">Solo repasos vencidos (sin nuevas)</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {practiceMode === 'normal' && (
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
                 <label
@@ -2326,7 +2647,7 @@ export function TrainView({
                     </span>
                   </div>
 
-                  <div className="flex items-center gap-2 text-[11.5px]">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
                     <button
                       type="button"
                       onClick={selectAllAvailableLines}
@@ -2337,6 +2658,16 @@ export function TrainView({
                       className="rounded px-1.5 py-0.5 text-[#C9A462] transition-colors hover:bg-[#C9A462]/12 hover:text-[#F4EBD7] disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       Seleccionar todas
+                    </button>
+                    <span className="text-[#454D5C]" aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      onClick={selectUnder90Lines}
+                      disabled={under90LineIds.length === 0}
+                      title="Marcar todas las variantes con menos del 90% de acierto o sin porcentaje registrado"
+                      className="rounded px-1.5 py-0.5 text-[#D8B779] transition-colors hover:bg-[#C9A462]/12 hover:text-[#F4EBD7] disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      Solo &lt; 90%
                     </button>
                     <span className="text-[#454D5C]" aria-hidden="true">·</span>
                     <button
@@ -2405,12 +2736,7 @@ export function TrainView({
 
                           <div className="flex shrink-0 items-center gap-2 font-mono text-[10.5px] tabular-nums text-[#7C8699]">
                             <span>{entry.line.stats.totalMoves} jug.</span>
-                            {practiceMode === 'sm2' && (
-                              <span className={dueCountForLine > 0 ? 'text-[#D8B779]' : 'text-[#8ED0AC]'}>
-                                {dueCountForLine > 0 ? `${dueCountForLine} pend.` : 'Al día'}
-                              </span>
-                            )}
-                            {practiceMode !== 'sm2' && p && (
+                            {p && (
                               <span className="text-[#8ED0AC]">{p.bestAccuracy}%</span>
                             )}
                           </div>
@@ -2457,741 +2783,832 @@ export function TrainView({
                 </div>
               </div>
 
-              <div>
-                <label
-                  htmlFor="train-max-depth"
-                  className="mb-1.5 block text-[11.5px] text-[#8F98AB]"
-                >
-                  Profundidad máxima (SM-2)
-                </label>
-                <select
-                  id="train-max-depth"
-                  value={maxTrainingMoves}
-                  onChange={(e) => setMaxTrainingMoves(Number.parseInt(e.target.value, 10))}
-                  className="w-full rounded border border-white/[0.12] bg-[#0F1115] px-2.5 py-2 text-[12.5px] text-[#ECEEF2] focus:border-[#C9A462]/60 focus:outline-none"
-                >
-                  {MAX_MOVES_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-                <p className="mt-1 text-[11px] text-[#7C8699]">
-                  No recorta el repertorio: Estudio, Buscar y Practicar IA mantienen todas las jugadas.
-                </p>
-              </div>
-
-              <div className="sm:col-span-2 grid gap-3 rounded-md border border-white/[0.07] bg-[#101319] p-3.5 sm:grid-cols-2">
-                <div>
-                  <label
-                    htmlFor="train-new-per-day"
-                    className="mb-1 flex items-center justify-between text-[11.5px] text-[#8F98AB]"
-                  >
-                    <span>Nuevas por día</span>
-                    <span className="font-mono text-[#ECEEF2] tabular-nums">
-                      {dailyUsage.date === getLocalDateKey() ? dailyUsage.newDone : 0}/{dailyCaps.newPerDay}
-                    </span>
-                  </label>
-                  <input
-                    id="train-new-per-day"
-                    type="number"
-                    min={0}
-                    max={20}
-                    value={dailyCaps.newPerDay}
-                    onChange={(e) => {
-                      const val = Math.max(0, Math.min(20, Number.parseInt(e.target.value, 10) || 0));
-                      setDailyCaps((prev) => ({ ...prev, newPerDay: val }));
-                    }}
-                    className="w-full rounded border border-white/[0.12] bg-[#0F1115] px-2.5 py-1.5 font-mono text-[12.5px] text-[#ECEEF2] tabular-nums focus:border-[#C9A462]/60 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label
-                    htmlFor="train-reviews-per-day"
-                    className="mb-1 flex items-center justify-between text-[11.5px] text-[#8F98AB]"
-                  >
-                    <span>Repasos por día</span>
-                    <span className="font-mono text-[#ECEEF2] tabular-nums">
-                      {dailyUsage.date === getLocalDateKey() ? dailyUsage.reviewsDone : 0}/{dailyCaps.reviewsPerDay}
-                    </span>
-                  </label>
-                  <input
-                    id="train-reviews-per-day"
-                    type="number"
-                    min={5}
-                    max={100}
-                    value={dailyCaps.reviewsPerDay}
-                    onChange={(e) => {
-                      const val = Math.max(5, Math.min(100, Number.parseInt(e.target.value, 10) || 5));
-                      setDailyCaps((prev) => ({ ...prev, reviewsPerDay: val }));
-                    }}
-                    className="w-full rounded border border-white/[0.12] bg-[#0F1115] px-2.5 py-1.5 font-mono text-[12.5px] text-[#ECEEF2] tabular-nums focus:border-[#C9A462]/60 focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              {practiceMode === 'normal' && (
-                <div className="sm:col-span-2">
-                  <label
-                    htmlFor="train-start-move"
-                    className="mb-1.5 block text-[11.5px] text-[#8F98AB]"
-                  >
-                    Punto de inicio
-                  </label>
-                  <select
-                    id="train-start-move"
-                    value={isRandomModeSelected ? 0 : startPlyOffset}
-                    disabled={isRandomModeSelected}
-                    onChange={(e) => setStartPlyOffset(Number.parseInt(e.target.value, 10) || 0)}
-                    className="w-full rounded border border-white/[0.12] bg-[#0F1115] px-2.5 py-2 text-[12.5px] text-[#ECEEF2] focus:border-[#C9A462]/60 focus:outline-none disabled:cursor-not-allowed disabled:opacity-55"
-                  >
-                    {isRandomModeSelected ? (
-                      <option value={0}>
-                        {selectedLineIds.size > 1
-                          ? `Desde la jugada 1 (${selectedLineIds.size} líneas seleccionadas)`
-                          : 'Desde la jugada 1 (variante aleatoria)'}
-                      </option>
-                    ) : (
-                      startOptions.map((opt) => (
-                        <option key={opt.plyOffset} value={opt.plyOffset}>
-                          {opt.label}
-                        </option>
-                      ))
-                    )}
-                  </select>
-                </div>
-              )}
-            </div>
-
-            {practiceMode === 'normal' && isRandomModeSelected && availableBranches.length > 0 && (
-              <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.07] pt-4">
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-[#9BA3B4]">
-                  <Shuffle className="h-3.5 w-3.5 text-[#C9A462]" aria-hidden="true" />
-                  <span className="font-medium text-[#ECEEF2]">
-                    {selectedLineIds.size > 1
-                      ? `${selectedLineIds.size} líneas seleccionadas`
-                      : 'Modo aleatorio'}
-                  </span>
-                  <span className="text-[#4F5666]" aria-hidden="true">·</span>
-                  <span>
-                    {availableBranches.length}{' '}
-                    {availableBranches.length === 1 ? 'variante en el pool' : 'variantes en el pool'}
-                  </span>
-                  <span className="text-[#4F5666]" aria-hidden="true">·</span>
-                  <span>Cada sesión rota ramas sin repetir</span>
-                </div>
-
+              {/* Collapsible Ajustes avanzados (closed by default) */}
+              <div className="sm:col-span-2 overflow-hidden rounded-md border border-white/[0.08] bg-[#101319]">
                 <button
                   type="button"
-                  onClick={() => startRandomSession(playerSide)}
-                  className="inline-flex items-center gap-2 rounded-md bg-[#C9A462] px-4 py-2 text-[13px] font-semibold text-[#111317] transition-colors hover:bg-[#D8B779]"
+                  onClick={() => setAdvancedOpen((v) => !v)}
+                  aria-expanded={advancedOpen}
+                  className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-white/[0.03]"
                 >
-                  <Shuffle className="h-4 w-4" aria-hidden="true" />
-                  {selectedLineIds.size > 1
-                    ? `Entrenar selección (${selectedLineIds.size})`
-                    : 'Comenzar aleatorio'}
-                </button>
-              </div>
-            )}
-
-            {practiceMode === 'normal' && !isRandomModeSelected && chosenLineEntry && (
-              <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.07] pt-4">
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-[#9BA3B4]">
-                  <span
-                    className="font-semibold"
-                    style={{ color: chosenLineEntry.volumeAccent }}
-                  >
-                    {chosenLineEntry.volumeLabel}
+                  <span className="inline-flex items-center gap-2 text-[12px] font-medium text-[#D4D9E4]">
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-[#8F98AB]" aria-hidden="true" />
+                    <span>Ajustes avanzados</span>
                   </span>
-                  <span className="text-[#4F5666]" aria-hidden="true">·</span>
-                  <span>{chosenLineEntry.line.stats.totalMoves} jugadas</span>
-                  <span className="text-[#4F5666]" aria-hidden="true">·</span>
-                  <span className={getMasteryMeta(lineMeta[chosenLineEntry.line.id]?.mastery).textClass}>
-                    {getMasteryMeta(lineMeta[chosenLineEntry.line.id]?.mastery).label}
-                  </span>
-                  {lineMeta[chosenLineEntry.line.id]?.favorite && (
-                    <Star
-                      className="h-3.5 w-3.5 fill-[#C9A462] text-[#C9A462]"
-                      aria-label="Favorita"
+                  <span className="flex min-w-0 items-center gap-2 text-[11px] text-[#7C8699]">
+                    <span className="hidden truncate font-mono tabular-nums sm:inline">
+                      {isRandomModeSelected
+                        ? 'Desde la jugada 1'
+                        : startOptions.find((o) => o.plyOffset === startPlyOffset)?.label ?? 'Desde la jugada 1'}
+                    </span>
+                    <ChevronDown
+                      className={`h-3.5 w-3.5 shrink-0 transition-transform ${
+                        advancedOpen ? 'rotate-180 text-[#C9A462]' : ''
+                      }`}
+                      aria-hidden="true"
                     />
-                  )}
-                  {selectedProgress && (
-                    <>
-                      <span className="text-[#4F5666]" aria-hidden="true">·</span>
-                      <span className="text-[#8ED0AC]">
-                        Mejor: {selectedProgress.bestAccuracy}%
-                      </span>
-                      <span className="text-[#4F5666]" aria-hidden="true">·</span>
-                      <span>
-                        Último repaso: {formatPracticeDate(selectedProgress.lastPracticedAt)}
-                      </span>
-                    </>
-                  )}
-                </div>
+                  </span>
+                </button>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  {availableBranches.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={() => startRandomSession(playerSide)}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.14] bg-[#161920] px-3 py-2 text-[12.5px] font-medium text-[#ECEEF2] transition-colors hover:border-[#C9A462]/50 hover:text-[#F4EBD7]"
-                    >
-                      <Shuffle className="h-3.5 w-3.5 text-[#C9A462]" aria-hidden="true" />
-                      Rotar ramas ({availableBranches.length})
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() =>
-                      startSession(chosenLineEntry.line, playerSide, null, startPlyOffset)
-                    }
-                    className="inline-flex items-center gap-2 rounded-md bg-[#C9A462] px-4 py-2 text-[13px] font-semibold text-[#111317] transition-colors hover:bg-[#D8B779]"
-                  >
-                    <Play className="h-4 w-4" aria-hidden="true" />
-                    Comenzar entrenamiento
-                  </button>
-                </div>
+                {advancedOpen && (
+                  <div className="space-y-3 border-t border-white/[0.07] px-3.5 py-3">
+                    <div>
+                      <label
+                        htmlFor="train-start-move"
+                        className="mb-1 block text-[11.5px] text-[#8F98AB]"
+                      >
+                        Punto de inicio
+                      </label>
+                      <select
+                        id="train-start-move"
+                        value={isRandomModeSelected ? 0 : startPlyOffset}
+                        disabled={isRandomModeSelected}
+                        onChange={(e) => setStartPlyOffset(Number.parseInt(e.target.value, 10) || 0)}
+                        className="w-full rounded border border-white/[0.12] bg-[#0F1115] px-2.5 py-1.5 text-[12.5px] text-[#ECEEF2] focus:border-[#C9A462]/60 focus:outline-none disabled:cursor-not-allowed disabled:opacity-55"
+                      >
+                        {isRandomModeSelected ? (
+                          <option value={0}>
+                            {selectedLineIds.size > 1
+                              ? `Desde la jugada 1 (${selectedLineIds.size} líneas seleccionadas)`
+                              : 'Desde la jugada 1 (variante aleatoria)'}
+                          </option>
+                        ) : (
+                          startOptions.map((opt) => (
+                            <option key={opt.plyOffset} value={opt.plyOffset}>
+                              {opt.label}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    </div>
+                  </div>
+                )}
               </div>
+            </div>
             )}
 
-            {/* SM-2 Due Queue Panel (anti-avalanche caps, wave states, critical & suspended filters) */}
+            {/* SM-2 Collapsible Management & Settings Drawer */}
             {practiceMode === 'sm2' && (
-              <div className="space-y-4 border-t border-white/[0.07] pt-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="space-y-0.5">
-                    <p className="text-[13px] font-semibold text-[#ECEEF2]">
-                      {sm2DueCards.length === 0
-                        ? sm2CardStats.totalDueReviewsBeforeCap > 0 ||
-                          sm2CardStats.totalNewEligibleBeforeCap > 0
-                          ? '¡Meta diaria completada! El resto queda para mañana sin penalización.'
-                          : '¡Al día! No tienes posiciones SM-2 pendientes hoy.'
-                        : `${sm2DueCards.length} ${sm2DueCards.length === 1 ? 'tarjeta' : 'tarjetas'} en tu sesión de hoy (${sm2CardStats.dueReviewCards.length} repasos · ${sm2CardStats.dueNewCards.length} nuevas)`}
-                    </p>
-                    <p className="text-[12px] text-[#8F98AB]">
-                      FEN normalizado (4 campos)
-                      {maxTrainingMoves > 0
-                        ? ` · máx. jug. ${maxTrainingMoves} (${maxTrainingPlies} plies)`
-                        : ' · sin límite'}
-                      {sm2CardStats.mergedDuplicatesCount > 0 && (
-                        <>
-                          {' '}· <span className="text-[#C9A462]">{sm2CardStats.mergedDuplicatesCount} dup. fusionados</span>
-                        </>
-                      )}
-                      {sm2CardStats.excludedDeepCount > 0 && (
-                        <> · {sm2CardStats.excludedDeepCount} &gt; jug. {maxTrainingMoves} omitidas</>
-                      )}
-                      {sm2CardStats.excludedPausedCount > 0 && (
-                        <> · {sm2CardStats.excludedPausedCount} en pausa</>
-                      )}
-                    </p>
-                  </div>
-                  {sm2DueCards.length > 0 && sm2SubTab === 'queue' && (
-                    <button
-                      type="button"
-                      onClick={() => launchSm2Card(sm2DueCards[0])}
-                      className="inline-flex items-center gap-2 rounded-md bg-[#C9A462] px-4 py-2 text-[13px] font-semibold text-[#111317] hover:bg-[#D8B779]"
-                    >
-                      <CalendarClock className="h-4 w-4" aria-hidden="true" />
-                      Empezar repaso SM-2
-                    </button>
-                  )}
-                </div>
+              <div className="overflow-hidden rounded-lg border border-white/[0.08] bg-[#101319]">
+                <button
+                  type="button"
+                  onClick={() => setSm2ManageOpen((v) => !v)}
+                  aria-expanded={sm2ManageOpen}
+                  className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-white/[0.03]"
+                >
+                  <span className="inline-flex items-center gap-2 text-[12.5px] font-medium text-[#D4D9E4]">
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-[#8F98AB]" aria-hidden="true" />
+                    <span>Gestionar capítulos y ajustes</span>
+                  </span>
+                  <span className="flex min-w-0 items-center gap-2 text-[11px] text-[#7C8699]">
+                    <span className="hidden truncate font-mono tabular-nums sm:inline">
+                      {playerSide === 'w' ? 'Blancas' : 'Negras'} · {dailyCaps.newPerDay} nuevas/día · {dailyCaps.reviewsPerDay} repasos/día
+                    </span>
+                    <ChevronDown
+                      className={`h-4 w-4 shrink-0 transition-transform ${
+                        sm2ManageOpen ? 'rotate-180 text-[#C9A462]' : ''
+                      }`}
+                      aria-hidden="true"
+                    />
+                  </span>
+                </button>
 
-                {/* Sub-tabs: Cola de hoy | Críticas | Suspendidas */}
-                <div className="flex flex-wrap items-center gap-1.5 border-b border-white/[0.06] pb-2">
-                  <button
-                    type="button"
-                    onClick={() => setSm2SubTab('queue')}
-                    className={`rounded px-2.5 py-1 text-[12px] font-medium transition-colors ${
-                      sm2SubTab === 'queue'
-                        ? 'bg-[#C9A462]/18 text-[#F4EBD7]'
-                        : 'text-[#8F98AB] hover:text-[#ECEEF2]'
-                    }`}
-                  >
-                    Cola de hoy ({sm2DueCards.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSm2SubTab('critical')}
-                    className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[12px] font-medium transition-colors ${
-                      sm2SubTab === 'critical'
-                        ? 'bg-[#D98C5F]/22 text-[#F3B997]'
-                        : 'text-[#8F98AB] hover:text-[#ECEEF2]'
-                    }`}
-                  >
-                    <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
-                    Críticas ({sm2CardStats.criticalCards.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSm2SubTab('suspended')}
-                    className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[12px] font-medium transition-colors ${
-                      sm2SubTab === 'suspended'
-                        ? 'bg-white/[0.12] text-[#ECEEF2]'
-                        : 'text-[#8F98AB] hover:text-[#ECEEF2]'
-                    }`}
-                  >
-                    <Ban className="h-3.5 w-3.5" aria-hidden="true" />
-                    Suspendidas ({sm2CardStats.suspendedCards.length})
-                  </button>
-                </div>
-
-                {sm2SubTab === 'queue' && sm2DueCards.length > 0 && (
-                  <div className="divide-y divide-white/[0.06] overflow-hidden rounded-md border border-white/[0.08] bg-[#111419]">
-                    {sm2DueCards.slice(0, 25).map((card) => {
-                      const extraChapters = Math.max(0, card.chapterLabels.length - 1);
-                      const fullMoveNum = Math.ceil(card.minPly / 2);
-                      return (
-                        <div
-                          key={card.key}
-                          className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 text-[12.5px]"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span
-                                className="font-semibold"
-                                style={{ color: card.volumeAccent }}
-                              >
-                                {card.volumeLabel}
-                              </span>
-                              <span className="text-[#4F5666]" aria-hidden="true">·</span>
-                              <span
-                                className="truncate text-[#ECEEF2]"
-                                title={card.chapterLabels.join(' · ')}
-                              >
-                                {card.chapterLabel}
-                              </span>
-                              {extraChapters > 0 && (
-                                <span
-                                  className="rounded bg-white/[0.07] px-1.5 py-0.5 text-[10.5px] font-medium text-[#A8B1C2]"
-                                  title={`Compartida en: ${card.chapterLabels.join(', ')}`}
-                                >
-                                  +{extraChapters} {extraChapters === 1 ? 'cap.' : 'caps.'}
-                                </span>
-                              )}
-                            </div>
-                            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-[#7C8699]">
-                              <span className="text-[#C8D0DF]">{card.moveHintLabel}</span>
-                              <span>·</span>
-                              <span className="font-mono tabular-nums">Jug. {fullMoveNum}</span>
-                              <span>·</span>
-                              <span className={card.isNew ? 'text-[#A8C4EA]' : 'font-medium text-[#D8B779]'}>
-                                {formatDueShortBadge(card.sm2)}
-                              </span>
-                              {card.sm2 && !card.isNew && (
-                                <>
-                                  <span>·</span>
-                                  <span className="font-mono tabular-nums">
-                                    Int: {card.sm2.interval}d
-                                  </span>
-                                  <span>·</span>
-                                  <span className="font-mono tabular-nums">
-                                    EF: {card.sm2.easeFactor.toFixed(2)}
-                                  </span>
-                                  {(card.sm2.consecutiveLapses ?? 0) > 0 && (
-                                    <>
-                                      <span>·</span>
-                                      <span className="text-[#E5A780]">
-                                        {card.sm2.consecutiveLapses} lapso{card.sm2.consecutiveLapses === 1 ? '' : 's'}
-                                      </span>
-                                    </>
-                                  )}
-                                </>
-                              )}
-                            </div>
-                          </div>
+                {sm2ManageOpen && (
+                  <div className="space-y-5 border-t border-white/[0.07] p-4">
+                    {/* Settings: Bando, Nuevas/día, Repasos/día, Profundidad máxima */}
+                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                      <div>
+                        <span className="mb-1 block text-[11.5px] text-[#8F98AB]">
+                          Bando
+                        </span>
+                        <div className="flex gap-1.5">
                           <button
                             type="button"
-                            onClick={() => launchSm2Card(card)}
-                            className="shrink-0 rounded border border-[#C9A462]/40 bg-[#C9A462]/12 px-2.5 py-1 text-[11.5px] font-medium text-[#F4EBD7] hover:bg-[#C9A462]/22"
+                            onClick={() => setPlayerSide('w')}
+                            className={`flex-1 rounded border px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
+                              playerSide === 'w'
+                                ? 'border-[#C9A462]/60 bg-[#C9A462]/15 text-[#F4EBD7]'
+                                : 'border-white/[0.1] bg-[#0F1115] text-[#9BA3B4] hover:text-[#ECEEF2]'
+                            }`}
                           >
-                            Repasar
+                            Blancas
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPlayerSide('b')}
+                            className={`flex-1 rounded border px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
+                              playerSide === 'b'
+                                ? 'border-[#C9A462]/60 bg-[#C9A462]/15 text-[#F4EBD7]'
+                                : 'border-white/[0.1] bg-[#0F1115] text-[#9BA3B4] hover:text-[#ECEEF2]'
+                            }`}
+                          >
+                            Negras
                           </button>
                         </div>
-                      );
-                    })}
-                  </div>
-                )}
+                      </div>
 
-                {sm2SubTab === 'critical' && (
-                  <div className="space-y-2">
-                    <p className="text-[12px] text-[#8F98AB]">
-                      Posiciones con 4 o más fallos consecutivos. Salen de la cola diaria para que puedas revisarlas con calma en Estudio.
-                    </p>
-                    {sm2CardStats.criticalCards.length === 0 ? (
-                      <div className="rounded-md border border-white/[0.06] bg-[#111419] px-4 py-4 text-center text-[12px] text-[#7C8699]">
-                        No hay tarjetas críticas detectadas.
+                      <div>
+                        <label
+                          htmlFor="train-new-per-day"
+                          className="mb-1 flex items-center justify-between text-[11.5px] text-[#8F98AB]"
+                        >
+                          <span>Nuevas por día</span>
+                          <span className="font-mono text-[#ECEEF2] tabular-nums">
+                            {dailyUsage.date === getLocalDateKey() ? dailyUsage.newDone : 0}/{dailyCaps.newPerDay}
+                          </span>
+                        </label>
+                        <input
+                          id="train-new-per-day"
+                          type="number"
+                          min={0}
+                          max={20}
+                          value={dailyCaps.newPerDay}
+                          onChange={(e) => {
+                            const val = Math.max(0, Math.min(20, Number.parseInt(e.target.value, 10) || 0));
+                            setDailyCaps((prev) => ({ ...prev, newPerDay: val }));
+                          }}
+                          className="w-full rounded border border-white/[0.12] bg-[#0F1115] px-2.5 py-1.5 font-mono text-[12.5px] text-[#ECEEF2] tabular-nums focus:border-[#C9A462]/60 focus:outline-none"
+                        />
                       </div>
-                    ) : (
-                      <div className="divide-y divide-white/[0.06] overflow-hidden rounded-md border border-[#D98C5F]/30 bg-[#111419]">
-                        {sm2CardStats.criticalCards.map((card) => (
-                          <div
-                            key={card.key}
-                            className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-[12.5px]"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="rounded bg-[#D98C5F]/20 px-1.5 py-0.5 text-[10.5px] font-semibold text-[#F3B997]">
-                                  Crítica
-                                </span>
-                                <span className="truncate text-[#ECEEF2]">{card.chapterLabel}</span>
-                              </div>
-                              <p className="mt-0.5 text-[11px] text-[#8F98AB]">
-                                {card.moveHintLabel} · {card.sm2?.consecutiveLapses ?? 4} fallos consecutivos
-                              </p>
-                            </div>
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              {onOpenInStudy && (
-                                <button
-                                  type="button"
-                                  onClick={() => onOpenInStudy(card.line, card.startNode)}
-                                  className="inline-flex items-center gap-1 rounded border border-white/[0.14] bg-[#161920] px-2.5 py-1 text-[11.5px] text-[#ECEEF2] hover:border-[#C9A462]/50"
-                                >
-                                  <BookOpen className="h-3 w-3" aria-hidden="true" />
-                                  Estudio
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => launchSm2Card(card)}
-                                className="rounded border border-[#D98C5F]/45 bg-[#D98C5F]/15 px-2.5 py-1 text-[11.5px] font-medium text-[#F3B997] hover:bg-[#D98C5F]/25"
-                              >
-                                Practicar
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleClearCriticalFlag(card)}
-                                className="rounded border border-white/[0.1] px-2 py-1 text-[11px] text-[#8F98AB] hover:text-[#ECEEF2]"
-                              >
-                                Devolver a cola
-                              </button>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
 
-                {sm2SubTab === 'suspended' && (
-                  <div className="space-y-2">
-                    <p className="text-[12px] text-[#8F98AB]">
-                      Posiciones marcadas como «Ya la sé / No preguntar más». Puedes reactivar cualquiera en cualquier momento.
-                    </p>
-                    {sm2CardStats.suspendedCards.length === 0 ? (
-                      <div className="rounded-md border border-white/[0.06] bg-[#111419] px-4 py-4 text-center text-[12px] text-[#7C8699]">
-                        No tienes posiciones suspendidas.
+                      <div>
+                        <label
+                          htmlFor="train-reviews-per-day"
+                          className="mb-1 flex items-center justify-between text-[11.5px] text-[#8F98AB]"
+                        >
+                          <span>Repasos por día</span>
+                          <span className="font-mono text-[#ECEEF2] tabular-nums">
+                            {dailyUsage.date === getLocalDateKey() ? dailyUsage.reviewsDone : 0}/{dailyCaps.reviewsPerDay}
+                          </span>
+                        </label>
+                        <input
+                          id="train-reviews-per-day"
+                          type="number"
+                          min={5}
+                          max={100}
+                          value={dailyCaps.reviewsPerDay}
+                          onChange={(e) => {
+                            const val = Math.max(5, Math.min(100, Number.parseInt(e.target.value, 10) || 5));
+                            setDailyCaps((prev) => ({ ...prev, reviewsPerDay: val }));
+                          }}
+                          className="w-full rounded border border-white/[0.12] bg-[#0F1115] px-2.5 py-1.5 font-mono text-[12.5px] text-[#ECEEF2] tabular-nums focus:border-[#C9A462]/60 focus:outline-none"
+                        />
                       </div>
-                    ) : (
-                      <div className="divide-y divide-white/[0.06] overflow-hidden rounded-md border border-white/[0.08] bg-[#111419]">
-                        {sm2CardStats.suspendedCards.map((card) => (
-                          <div
-                            key={card.key}
-                            className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-[12.5px]"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <span className="truncate text-[#ECEEF2]">{card.chapterLabel}</span>
-                              <p className="mt-0.5 text-[11px] text-[#8F98AB]">
-                                {card.moveHintLabel} · Jug. {Math.ceil(card.minPly / 2)}
-                              </p>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleSetCardSuspended(
-                                  {
-                                    key: card.key,
-                                    normalizedFen: card.normalizedFen,
-                                    side: card.side,
-                                    lineId: card.line.id,
-                                    lineIds: card.lineIds,
-                                    chapterLabels: card.chapterLabels,
-                                    minPly: card.minPly,
-                                  },
-                                  false
-                                )
-                              }
-                              className="rounded border border-[#5FB88A]/40 bg-[#5FB88A]/12 px-2.5 py-1 text-[11.5px] font-medium text-[#A9DFC1] hover:bg-[#5FB88A]/22"
-                            >
-                              Reactivar
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
 
-                {/* Wave Strategy & 3-segment Progress Bars per Chapter */}
-                {sm2CardStats.chapterProgress.length > 0 && (
-                  <div className="space-y-2.5 border-t border-white/[0.06] pt-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h3 className="text-[12.5px] font-semibold text-[#ECEEF2]">
-                        Progreso y oleadas por capítulo
-                      </h3>
-                      <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#8F98AB]">
-                        <span className="inline-flex items-center gap-1">
-                          <span className="h-2 w-2 rounded-sm bg-[#394150]" aria-hidden="true" />
-                          Por ver
-                        </span>
-                        <span className="inline-flex items-center gap-1">
-                          <span className="h-2 w-2 rounded-sm bg-[#C9A462]" aria-hidden="true" />
-                          Aprendiendo (&lt;14d)
-                        </span>
-                        <span className="inline-flex items-center gap-1">
-                          <span className="h-2 w-2 rounded-sm bg-[#5FB88A]" aria-hidden="true" />
-                          Consolidada (≥14d)
-                        </span>
+                      <div>
+                        <label
+                          htmlFor="train-max-depth"
+                          className="mb-1 block text-[11.5px] text-[#8F98AB]"
+                        >
+                          Profundidad máxima
+                        </label>
+                        <select
+                          id="train-max-depth"
+                          value={maxTrainingMoves}
+                          onChange={(e) => setMaxTrainingMoves(Number.parseInt(e.target.value, 10))}
+                          className="w-full rounded border border-white/[0.12] bg-[#0F1115] px-2.5 py-1.5 text-[12.5px] text-[#ECEEF2] focus:border-[#C9A462]/60 focus:outline-none"
+                        >
+                          {MAX_MOVES_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
                       </div>
                     </div>
 
-                    <div className="divide-y divide-white/[0.06] overflow-hidden rounded-md border border-white/[0.08] bg-[#111419]">
-                      {sm2CardStats.chapterProgress.map((ch) => {
-                        const activeTotal =
-                          ch.unseenCount + ch.learningCount + ch.consolidatedCount;
-                        const pctUnseen =
-                          activeTotal > 0 ? (ch.unseenCount / activeTotal) * 100 : 100;
-                        const pctLearning =
-                          activeTotal > 0 ? (ch.learningCount / activeTotal) * 100 : 0;
-                        const pctConsolidated =
-                          activeTotal > 0 ? (ch.consolidatedCount / activeTotal) * 100 : 0;
-                        return (
-                          <div key={ch.chapterKey} className="space-y-2 px-3.5 py-2.5">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="min-w-0 flex-1">
-                                <span
-                                  className="text-[11px] font-semibold"
-                                  style={{ color: ch.volumeAccent }}
-                                >
-                                  {ch.volumeLabel}
-                                </span>
-                                <span className="mx-1.5 text-[#4F5666]" aria-hidden="true">·</span>
-                                <span className="text-[12.5px] font-medium text-[#ECEEF2]">
-                                  {ch.chapterLabel}
-                                </span>
-                              </div>
-                              {onUpdateChapterWaveState && (
-                                <div
-                                  role="group"
-                                  aria-label={`Estado de ${ch.chapterLabel}`}
-                                  className="inline-flex items-center gap-0.5 rounded border border-white/[0.08] bg-[#0B0D11] p-0.5"
-                                >
-                                  {WAVE_STATE_OPTIONS.map((opt) => (
-                                    <button
-                                      key={opt.id}
-                                      type="button"
-                                      onClick={() =>
-                                        onUpdateChapterWaveState(ch.chapterKey, opt.id)
-                                      }
-                                      className={`rounded-[3px] border px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
-                                        ch.waveState === opt.id
-                                          ? opt.activeCls
-                                          : 'border-transparent text-[#7C8699] hover:text-[#D4D9E4]'
-                                      }`}
-                                    >
-                                      {opt.label}
-                                    </button>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
+                    {/* Compact Chapter Mastery & Wave Controls Table */}
+                    {sm2CardStats.chapterProgress.length > 0 && (
+                      <div className="space-y-2 border-t border-white/[0.06] pt-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h3 className="text-[12.5px] font-semibold text-[#ECEEF2]">
+                            Dominio por capítulo (SM-2)
+                          </h3>
+                          <span className="text-[11px] text-[#7C8699]">
+                            Activa o pausa capítulos; pulsa un nombre para repasar una tarjeta suya
+                          </span>
+                        </div>
 
-                            {/* 3-segment bar */}
-                            <div className="flex h-2 w-full overflow-hidden rounded-full bg-[#1C212B]">
-                              {pctConsolidated > 0 && (
-                                <div
-                                  className="h-full bg-[#5FB88A] transition-all"
-                                  style={{ width: `${pctConsolidated}%` }}
-                                  title={`Consolidada: ${ch.consolidatedCount}`}
-                                />
-                              )}
-                              {pctLearning > 0 && (
-                                <div
-                                  className="h-full bg-[#C9A462] transition-all"
-                                  style={{ width: `${pctLearning}%` }}
-                                  title={`Aprendiendo: ${ch.learningCount}`}
-                                />
-                              )}
-                              {pctUnseen > 0 && (
-                                <div
-                                  className="h-full bg-[#394150] transition-all"
-                                  style={{ width: `${pctUnseen}%` }}
-                                  title={`Por ver: ${ch.unseenCount}`}
-                                />
-                              )}
-                            </div>
+                        <div className="overflow-x-auto rounded-lg border border-white/[0.08] bg-[#15181E]">
+                          <table className="w-full min-w-[600px] border-collapse text-left text-[12px]">
+                            <thead>
+                              <tr className="border-b border-white/[0.07] bg-[#101319] text-[10.5px] font-medium uppercase tracking-wider text-[#7C8699]">
+                                <th className="py-2 pl-3.5 pr-3">Capítulo</th>
+                                <th className="w-[140px] px-2 py-2">Progreso</th>
+                                <th className="w-[54px] px-2 py-2 text-right">Domin.</th>
+                                <th className="w-[78px] px-2 py-2 text-right">Estado</th>
+                                {onUpdateChapterWaveState && (
+                                  <th className="w-[196px] py-2 pl-2 pr-3.5 text-right">Oleada</th>
+                                )}
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-white/[0.06]">
+                              {sm2CardStats.chapterProgress.map((ch) => {
+                                const chTotal =
+                                  ch.unseenCount + ch.learningCount + ch.consolidatedCount;
+                                const chConsolidatedPct =
+                                  chTotal > 0 ? Math.round((ch.consolidatedCount / chTotal) * 100) : 0;
+                                const chLearningPct =
+                                  chTotal > 0 ? Math.round((ch.learningCount / chTotal) * 100) : 0;
+                                return (
+                                  <tr
+                                    key={ch.chapterKey}
+                                    className="transition-colors hover:bg-white/[0.02]"
+                                  >
+                                    <td className="max-w-[260px] py-2 pl-3.5 pr-3">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleLaunchChapterSm2(ch.chapterKey)}
+                                        className="block w-full truncate text-left transition-colors hover:text-[#F4EBD7]"
+                                        title={`${ch.volumeLabel} · ${ch.chapterLabel}`}
+                                      >
+                                        <span
+                                          className="font-semibold"
+                                          style={{ color: ch.volumeAccent }}
+                                        >
+                                          {ch.volumeLabel}
+                                        </span>
+                                        <span className="mx-1.5 text-[#4F5666]" aria-hidden="true">
+                                          ·
+                                        </span>
+                                        <span className="text-[#ECEEF2]">{ch.chapterLabel}</span>
+                                      </button>
+                                    </td>
 
-                            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10.5px] tabular-nums text-[#8F98AB]">
-                              <span>Por ver: {ch.unseenCount}</span>
-                              <span className="text-[#D8B779]">
-                                Aprendiendo: {ch.learningCount}
-                              </span>
-                              <span className="text-[#8ED0AC]">
-                                Consolidada: {ch.consolidatedCount}
-                              </span>
-                              {ch.criticalCount > 0 && (
-                                <span className="text-[#F3B997]">
-                                  Críticas: {ch.criticalCount}
-                                </span>
-                              )}
-                              {ch.suspendedCount > 0 && (
-                                <span className="text-[#7C8699]">
-                                  Susp.: {ch.suspendedCount}
-                                </span>
-                              )}
-                            </div>
+                                    <td className="px-2 py-2">
+                                      <div
+                                        className="flex h-1.5 w-full overflow-hidden rounded-full bg-white/[0.06]"
+                                        title={`Consolidada (≥14d): ${ch.consolidatedCount} · Aprendiendo (<14d): ${ch.learningCount} · Por ver: ${ch.unseenCount}`}
+                                      >
+                                        {chConsolidatedPct > 0 && (
+                                          <div
+                                            className="h-full bg-[#5FB88A] transition-all"
+                                            style={{ width: `${chConsolidatedPct}%` }}
+                                          />
+                                        )}
+                                        {chLearningPct > 0 && (
+                                          <div
+                                            className="h-full bg-[#C9A462]/80 transition-all"
+                                            style={{
+                                              width: `${Math.min(
+                                                chLearningPct,
+                                                100 - chConsolidatedPct
+                                              )}%`,
+                                            }}
+                                          />
+                                        )}
+                                      </div>
+                                    </td>
+
+                                    <td className="whitespace-nowrap px-2 py-2 text-right font-mono text-[11.5px] font-semibold tabular-nums text-[#8ED0AC]">
+                                      {chConsolidatedPct}%
+                                    </td>
+
+                                    <td className="whitespace-nowrap px-2 py-2 text-right font-mono text-[10.5px] tabular-nums">
+                                      {ch.dueReviewsCount > 0 ? (
+                                        <span className="text-[#F0B896]">{ch.dueReviewsCount} venc.</span>
+                                      ) : (
+                                        <span className="text-[#7C8699]">Al día</span>
+                                      )}
+                                    </td>
+
+                                    {onUpdateChapterWaveState && (
+                                      <td className="whitespace-nowrap py-1.5 pl-2 pr-3.5 text-right">
+                                        <div
+                                          role="group"
+                                          aria-label={`Estado de ${ch.chapterLabel}`}
+                                          className="inline-flex items-center gap-0.5 rounded border border-white/[0.08] bg-[#0B0D11] p-0.5"
+                                        >
+                                          {WAVE_STATE_OPTIONS.map((opt) => (
+                                            <button
+                                              key={opt.id}
+                                              type="button"
+                                              onClick={() =>
+                                                onUpdateChapterWaveState(ch.chapterKey, opt.id)
+                                              }
+                                              className={`rounded-[3px] border px-1.5 py-0.5 text-[10.5px] font-medium leading-tight transition-colors ${
+                                                ch.waveState === opt.id
+                                                  ? opt.activeCls
+                                                  : 'border-transparent text-[#7C8699] hover:text-[#D4D9E4]'
+                                              }`}
+                                            >
+                                              {opt.label}
+                                            </button>
+                                          ))}
+                                        </div>
+                                      </td>
+                                    )}
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Discreet sub-tabs: Cola de hoy | Críticas | Suspendidas */}
+                    <div className="space-y-3 border-t border-white/[0.06] pt-4">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setSm2SubTab('queue')}
+                          className={`rounded px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                            sm2SubTab === 'queue'
+                              ? 'bg-[#C9A462]/18 text-[#F4EBD7]'
+                              : 'text-[#8F98AB] hover:text-[#ECEEF2]'
+                          }`}
+                        >
+                          Cola de hoy ({sm2DueCards.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSm2SubTab('critical')}
+                          className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                            sm2SubTab === 'critical'
+                              ? 'bg-[#D98C5F]/22 text-[#F3B997]'
+                              : 'text-[#8F98AB] hover:text-[#ECEEF2]'
+                          }`}
+                        >
+                          <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+                          Críticas ({sm2CardStats.criticalCards.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSm2SubTab('suspended')}
+                          className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                            sm2SubTab === 'suspended'
+                              ? 'bg-white/[0.12] text-[#ECEEF2]'
+                              : 'text-[#8F98AB] hover:text-[#ECEEF2]'
+                          }`}
+                        >
+                          <Ban className="h-3.5 w-3.5" aria-hidden="true" />
+                          Suspendidas ({sm2CardStats.suspendedCards.length})
+                        </button>
+                      </div>
+
+                      {sm2SubTab === 'queue' && (
+                        sm2DueCards.length === 0 ? (
+                          <div className="rounded-md border border-white/[0.06] bg-[#111419] px-4 py-4 text-center text-[12px] text-[#7C8699]">
+                            No hay tarjetas pendientes en la cola de hoy.
                           </div>
-                        );
-                      })}
+                        ) : (
+                          <div className="divide-y divide-white/[0.06] overflow-hidden rounded-md border border-white/[0.08] bg-[#111419]">
+                            {sm2DueCards.slice(0, 25).map((card) => {
+                              const fullMoveNum = Math.ceil(card.minPly / 2);
+                              const dueLabel = formatDueShortBadge(card.sm2);
+                              return (
+                                <div
+                                  key={card.key}
+                                  className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 text-[12.5px]"
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <span
+                                        className="font-semibold"
+                                        style={{ color: card.volumeAccent }}
+                                      >
+                                        {card.volumeLabel}
+                                      </span>
+                                      <span className="text-[#4F5666]" aria-hidden="true">·</span>
+                                      <span
+                                        className="truncate text-[#ECEEF2]"
+                                        title={card.chapterLabels.join(' · ')}
+                                      >
+                                        {card.chapterLabel}
+                                      </span>
+                                    </div>
+                                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-[#8F98AB]">
+                                      <span>Jug. {fullMoveNum}</span>
+                                      <span>·</span>
+                                      <span
+                                        className={
+                                          card.isNew
+                                            ? 'text-[#A8C4EA]'
+                                            : 'font-medium text-[#D8B779]'
+                                        }
+                                      >
+                                        {dueLabel}
+                                      </span>
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => launchSm2Card(card)}
+                                    className="shrink-0 rounded border border-[#C9A462]/40 bg-[#C9A462]/12 px-2.5 py-1 text-[11.5px] font-medium text-[#F4EBD7] hover:bg-[#C9A462]/22"
+                                  >
+                                    Repasar
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )
+                      )}
+
+                      {sm2SubTab === 'critical' && (
+                        sm2CardStats.criticalCards.length === 0 ? (
+                          <div className="rounded-md border border-white/[0.06] bg-[#111419] px-4 py-4 text-center text-[12px] text-[#7C8699]">
+                            No hay tarjetas críticas detectadas.
+                          </div>
+                        ) : (
+                          <div className="divide-y divide-white/[0.06] overflow-hidden rounded-md border border-[#D98C5F]/30 bg-[#111419]">
+                            {sm2CardStats.criticalCards.map((card) => (
+                              <div
+                                key={card.key}
+                                className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-[12.5px]"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="rounded bg-[#D98C5F]/20 px-1.5 py-0.5 text-[10.5px] font-semibold text-[#F3B997]">
+                                      Crítica
+                                    </span>
+                                    <span className="truncate text-[#ECEEF2]">{card.chapterLabel}</span>
+                                  </div>
+                                  <p className="mt-0.5 text-[11px] text-[#8F98AB]">
+                                    Jug. {Math.ceil(card.minPly / 2)}
+                                  </p>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {onOpenInStudy && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onOpenInStudy(card.line, card.startNode)}
+                                      className="inline-flex items-center gap-1 rounded border border-white/[0.14] bg-[#161920] px-2.5 py-1 text-[11.5px] text-[#ECEEF2] hover:border-[#C9A462]/50"
+                                    >
+                                      <BookOpen className="h-3 w-3" aria-hidden="true" />
+                                      Estudio
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => launchSm2Card(card)}
+                                    className="rounded border border-[#D98C5F]/45 bg-[#D98C5F]/15 px-2.5 py-1 text-[11.5px] font-medium text-[#F3B997] hover:bg-[#D98C5F]/25"
+                                  >
+                                    Repasar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleClearCriticalFlag(card)}
+                                    className="rounded border border-white/[0.1] px-2 py-1 text-[11px] text-[#8F98AB] hover:text-[#ECEEF2]"
+                                  >
+                                    Devolver a cola
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )
+                      )}
+
+                      {sm2SubTab === 'suspended' && (
+                        sm2CardStats.suspendedCards.length === 0 ? (
+                          <div className="rounded-md border border-white/[0.06] bg-[#111419] px-4 py-4 text-center text-[12px] text-[#7C8699]">
+                            No tienes posiciones suspendidas.
+                          </div>
+                        ) : (
+                          <div className="divide-y divide-white/[0.06] overflow-hidden rounded-md border border-white/[0.08] bg-[#111419]">
+                            {sm2CardStats.suspendedCards.map((card) => (
+                              <div
+                                key={card.key}
+                                className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-[12.5px]"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <span className="truncate text-[#ECEEF2]">{card.chapterLabel}</span>
+                                  <p className="mt-0.5 text-[11px] text-[#8F98AB]">
+                                    Jug. {Math.ceil(card.minPly / 2)}
+                                  </p>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleSetCardSuspended(
+                                      {
+                                        key: card.key,
+                                        normalizedFen: card.normalizedFen,
+                                        side: card.side,
+                                        lineId: card.line.id,
+                                        lineIds: card.lineIds,
+                                        chapterLabels: card.chapterLabels,
+                                        minPly: card.minPly,
+                                      },
+                                      false
+                                    )
+                                  }
+                                  className="rounded border border-[#5FB88A]/40 bg-[#5FB88A]/12 px-2.5 py-1 text-[11.5px] font-medium text-[#A9DFC1] hover:bg-[#5FB88A]/22"
+                                >
+                                  Reactivar
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )
+                      )}
                     </div>
                   </div>
                 )}
               </div>
             )}
 
-            {/* Weak Points Panel (Train failures + Mis partidas deviations) */}
+            {/* Weak Points Panel: global automatic list of lines with > 4 accumulated fails */}
             {practiceMode === 'weak' && (
-              <div className="space-y-3 border-t border-white/[0.07] pt-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-4">
                   <div className="space-y-0.5">
-                    <p className="text-[13px] font-semibold text-[#ECEEF2]">
+                    <p className="text-[13.5px] font-semibold text-[#ECEEF2]">
                       {weakPoints.length === 0
-                        ? 'Sin puntos débiles detectados todavía.'
-                        : `${weakPoints.length} ${weakPoints.length === 1 ? 'posición débil' : 'posiciones débiles'} para reforzar`}
+                        ? 'Sin puntos débiles críticos'
+                        : `${weakPoints.length} ${weakPoints.length === 1 ? 'línea para reforzar' : 'líneas para reforzar'}`}
                     </p>
                     <p className="text-[12px] text-[#8F98AB]">
-                      Cruza tus fallos en Entrenar con las primeras desviaciones propias de «Mis partidas» por FEN normalizado.
+                      Líneas con 4 o más errores, ordenadas por fallo más reciente.
                     </p>
                   </div>
                   {weakPoints.length > 0 && (
                     <button
                       type="button"
                       onClick={() => launchWeakItem(weakPoints[0], 0)}
-                      className="inline-flex items-center gap-2 rounded-md bg-[#D98C5F] px-4 py-2 text-[13px] font-semibold text-[#111317] hover:bg-[#E5A077]"
+                      className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-md bg-[#D98C5F] px-4 py-2 text-[13px] font-semibold text-[#111317] transition-colors hover:bg-[#E5A077]"
                     >
                       <Target className="h-4 w-4" aria-hidden="true" />
-                      Practicar puntos débiles
+                      Comenzar sesión ({weakPoints.length})
                     </button>
                   )}
                 </div>
 
-                {weakPoints.length > 0 && (
+                {weakPoints.length === 0 ? (
+                  <div className="rounded-md border border-[#5FB88A]/25 bg-[#5FB88A]/[0.06] px-4 py-6 text-center">
+                    <p className="text-[13px] font-medium text-[#9ED8B9]">
+                      ¡Buen trabajo! No tienes líneas con 4 o más errores.
+                    </p>
+                  </div>
+                ) : (
                   <div className="divide-y divide-white/[0.06] overflow-hidden rounded-md border border-white/[0.08] bg-[#111419]">
-                    {weakPoints.slice(0, 20).map((item, idx) => (
-                      <div
-                        key={item.key}
-                        className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 text-[12.5px]"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
+                    {weakPoints.map((item, idx) => {
+                      const displayTitle = item.line.title?.trim() || item.chapterLabel;
+                      return (
+                        <div
+                          key={item.key}
+                          className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 text-[12.5px] transition-colors hover:bg-white/[0.02]"
+                        >
+                          <div className="min-w-0 flex-1 space-y-0.5">
                             <span
-                              className="font-semibold"
+                              className="block text-[11px] font-semibold leading-tight"
                               style={{ color: item.volumeAccent }}
                             >
                               {item.volumeLabel}
                             </span>
-                            <span className="text-[#4F5666]" aria-hidden="true">·</span>
-                            <span
-                              className="truncate text-[#ECEEF2]"
-                              title={item.chapterLabels.join(' · ')}
+                            <p
+                              className="truncate text-[13px] font-medium text-[#ECEEF2]"
+                              title={displayTitle}
                             >
-                              {item.chapterLabel}
-                            </span>
-                            {item.chapterLabels.length > 1 && (
-                              <span
-                                className="rounded bg-white/[0.07] px-1.5 py-0.5 text-[10.5px] font-medium text-[#A8B1C2]"
-                                title={`Compartida en: ${item.chapterLabels.join(', ')}`}
-                              >
-                                +{item.chapterLabels.length - 1}{' '}
-                                {item.chapterLabels.length - 1 === 1 ? 'cap.' : 'caps.'}
-                              </span>
-                            )}
+                              {displayTitle}
+                            </p>
                           </div>
-                          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[#8F98AB]">
-                            <span>{item.moveHintLabel}</span>
-                            {item.fromTraining && item.fromMyGames ? (
-                              <span className="text-[#F0B896]">
-                                Entrenar + Mis partidas
-                              </span>
-                            ) : item.fromMyGames ? (
-                              <span className="text-[#A8C4EA]">
-                                Desviación en Mis partidas
-                                {item.playedWrongSan ? ` (${item.playedWrongSan})` : ''}
-                              </span>
-                            ) : (
-                              <span className="text-[#E5A780]">
-                                Fallo en Entrenar ({item.failCount})
-                              </span>
+
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {onOpenInStudy && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenInStudy(item.line, item.startNode)}
+                                className="inline-flex items-center gap-1 whitespace-nowrap rounded border border-white/[0.12] bg-[#161920] px-2.5 py-1 text-[11.5px] font-medium text-[#C6CDD9] transition-colors hover:border-[#C9A462]/50 hover:text-[#F4EBD7]"
+                              >
+                                <BookOpen className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                Ver en Estudio
+                              </button>
                             )}
+                            <button
+                              type="button"
+                              onClick={() => launchWeakItem(item, idx)}
+                              className="inline-flex items-center gap-1 whitespace-nowrap rounded border border-[#D98C5F]/45 bg-[#D98C5F]/14 px-2.5 py-1 text-[11.5px] font-medium text-[#F0B896] transition-colors hover:bg-[#D98C5F]/24"
+                            >
+                              <Target className="h-3 w-3 shrink-0" aria-hidden="true" />
+                              Repasar línea
+                            </button>
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => launchWeakItem(item, idx)}
-                          className="shrink-0 rounded border border-[#D98C5F]/40 bg-[#D98C5F]/12 px-2.5 py-1 text-[11.5px] font-medium text-[#F0B896] hover:bg-[#D98C5F]/22"
-                        >
-                          Entrenar
-                        </button>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
             )}
           </section>
-
-          {/* Compact saved-progress overview across practiced lines */}
-          {Object.keys(trainingProgress).length > 0 && (
-            <section className="space-y-2.5">
-              <h2 className="font-serif text-[18px] font-semibold text-[#ECEEF2]">
-                Historial de repaso
-              </h2>
-              <div className="divide-y divide-white/[0.06] overflow-hidden rounded-lg border border-white/[0.08] bg-[#15181E]">
-                {Object.values(trainingProgress)
-                  .sort((a, b) => b.lastPracticedAt.localeCompare(a.lastPracticedAt))
-                  .slice(0, 10)
-                  .map((entry) => {
-                    const meta = searchIndex.lines.find((l) => l.line.id === entry.lineId);
-                    if (!meta) return null;
-                    return (
-                      <div
-                        key={`${entry.lineId}:${entry.side}`}
-                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-[12.5px]"
-                      >
-                        <div className="min-w-0">
-                          <span
-                            className="font-semibold"
-                            style={{ color: meta.volumeAccent }}
-                          >
-                            {meta.volumeLabel}
-                          </span>
-                          <span className="mx-1.5 text-[#4F5666]" aria-hidden="true">·</span>
-                          <span className="text-[#ECEEF2]">{meta.eventLabel}</span>
-                          <span className="ml-2 text-[11.5px] text-[#7C8699]">
-                            ({entry.side === 'w' ? 'Blancas' : 'Negras'})
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-4 text-[12px]">
-                          <span className="font-mono tabular-nums text-[#8ED0AC]">
-                            Mejor: {entry.bestAccuracy}%
-                          </span>
-                          <span className="text-[#8F98AB]">
-                            {formatPracticeDate(entry.lastPracticedAt)}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => startSession(meta.line, entry.side, null, 0)}
-                            className="rounded border border-white/[0.12] bg-[#1D212A] px-2.5 py-1 text-[11.5px] text-[#ECEEF2] hover:border-[#C9A462]/50"
-                          >
-                            Repasar
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-              </div>
-            </section>
+          </>
           )}
+
+          {/* Tab 2: Progreso e historial */}
+          {mainTab === 'progress' && (() => {
+            const todayKey = getLocalDateKey();
+            const newDoneToday = dailyUsage.date === todayKey ? dailyUsage.newDone : 0;
+            const reviewsDoneToday = dailyUsage.date === todayKey ? dailyUsage.reviewsDone : 0;
+            const totalDoneToday = newDoneToday + reviewsDoneToday;
+            const progressEntries = Object.values(trainingProgress);
+            const avgAccuracy =
+              progressEntries.length > 0
+                ? Math.round(
+                    progressEntries.reduce(
+                      (sum, entry) =>
+                        sum +
+                        (typeof entry.lastAccuracy === 'number' && Number.isFinite(entry.lastAccuracy)
+                          ? entry.lastAccuracy
+                          : entry.bestAccuracy),
+                      0
+                    ) / progressEntries.length
+                  )
+                : null;
+            const totalActiveSm2 = sm2CardStats.chapterProgress.reduce(
+              (sum, ch) => sum + ch.unseenCount + ch.learningCount + ch.consolidatedCount,
+              0
+            );
+            const totalConsolidatedSm2 = sm2CardStats.chapterProgress.reduce(
+              (sum, ch) => sum + ch.consolidatedCount,
+              0
+            );
+            const consolidatedPct =
+              totalActiveSm2 > 0 ? Math.round((totalConsolidatedSm2 / totalActiveSm2) * 100) : 0;
+
+            return (
+              <div className="space-y-6">
+                {/* Compact training summary metrics */}
+                <section
+                  aria-label="Resumen de métricas de entrenamiento"
+                  className="grid grid-cols-2 gap-3 sm:grid-cols-4"
+                >
+                  <div className="rounded-lg border border-white/[0.08] bg-[#15181E] p-3.5">
+                    <span className="block text-[11px] font-medium text-[#8F98AB]">
+                      Repasos hoy
+                    </span>
+                    <span className="mt-1 block font-mono text-[22px] font-semibold tabular-nums text-[#ECEEF2]">
+                      {totalDoneToday}
+                    </span>
+                    <span className="mt-0.5 block font-mono text-[10.5px] tabular-nums text-[#7C8699]">
+                      {reviewsDoneToday} repasos · {newDoneToday} nuevas
+                    </span>
+                  </div>
+
+                  <div className="rounded-lg border border-white/[0.08] bg-[#15181E] p-3.5">
+                    <span className="block text-[11px] font-medium text-[#8F98AB]">
+                      Pendientes SM-2
+                    </span>
+                    <span className="mt-1 block font-mono text-[22px] font-semibold tabular-nums text-[#E8C98A]">
+                      {sm2DueCards.length}
+                    </span>
+                    <span className="mt-0.5 block font-mono text-[10.5px] tabular-nums text-[#7C8699]">
+                      {sm2CardStats.dueReviewCards.length} venc. · {sm2CardStats.dueNewCards.length} nuevas
+                    </span>
+                  </div>
+
+                  <div className="rounded-lg border border-white/[0.08] bg-[#15181E] p-3.5">
+                    <span className="block text-[11px] font-medium text-[#8F98AB]">
+                      Precisión media
+                    </span>
+                    <span className="mt-1 block font-mono text-[22px] font-semibold tabular-nums text-[#9ED8B9]">
+                      {avgAccuracy !== null ? `${avgAccuracy}%` : '—'}
+                    </span>
+                    <span className="mt-0.5 block font-mono text-[10.5px] tabular-nums text-[#7C8699]">
+                      {progressEntries.length}{' '}
+                      {progressEntries.length === 1 ? 'línea repasada' : 'líneas repasadas'}
+                    </span>
+                  </div>
+
+                  <div className="rounded-lg border border-white/[0.08] bg-[#15181E] p-3.5">
+                    <span className="block text-[11px] font-medium text-[#8F98AB]">
+                      Dominadas (≥14d)
+                    </span>
+                    <span className="mt-1 block font-mono text-[22px] font-semibold tabular-nums text-[#8ED0AC]">
+                      {consolidatedPct}%
+                    </span>
+                    <span className="mt-0.5 block font-mono text-[10.5px] tabular-nums text-[#7C8699]">
+                      {totalConsolidatedSm2} / {totalActiveSm2} posiciones
+                    </span>
+                  </div>
+                </section>
+
+                {/* Full Historial de repaso */}
+                <section className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="font-serif text-[18px] font-semibold text-[#ECEEF2]">
+                      Historial de repaso
+                    </h2>
+                    {progressEntries.length > 0 && (
+                      <div
+                        role="group"
+                        aria-label="Ordenar historial de repaso"
+                        className="inline-flex items-center gap-0.5 rounded-md border border-white/[0.08] bg-[#15181E] p-0.5 text-[11.5px]"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setHistorySort('recent')}
+                          aria-pressed={historySort === 'recent'}
+                          className={`rounded-[4px] px-2.5 py-1 font-medium transition-colors ${
+                            historySort === 'recent'
+                              ? 'bg-[#C9A462]/20 text-[#F4EBD7]'
+                              : 'text-[#8F98AB] hover:text-[#ECEEF2]'
+                          }`}
+                        >
+                          Más reciente
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setHistorySort('worst')}
+                          aria-pressed={historySort === 'worst'}
+                          className={`rounded-[4px] px-2.5 py-1 font-medium transition-colors ${
+                            historySort === 'worst'
+                              ? 'bg-[#D98C5F]/20 text-[#F0B896]'
+                              : 'text-[#8F98AB] hover:text-[#ECEEF2]'
+                          }`}
+                        >
+                          Peor resultado
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {progressEntries.length === 0 ? (
+                    <div className="rounded-lg border border-white/[0.08] bg-[#15181E] px-6 py-10 text-center">
+                      <p className="font-serif text-[16px] text-[#ECEEF2]">
+                        Aún no hay sesiones registradas
+                      </p>
+                      <p className="mt-1 text-[12.5px] text-[#8F98AB]">
+                        Completa tu primera variante en la pestaña «Entrenar» para ver aquí tus resultados y evolución.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-white/[0.06] overflow-hidden rounded-lg border border-white/[0.08] bg-[#15181E]">
+                      {progressEntries
+                        .sort((a, b) => {
+                          if (historySort === 'worst') {
+                            const scoreA =
+                              typeof a.lastAccuracy === 'number' && Number.isFinite(a.lastAccuracy)
+                                ? a.lastAccuracy
+                                : a.bestAccuracy;
+                            const scoreB =
+                              typeof b.lastAccuracy === 'number' && Number.isFinite(b.lastAccuracy)
+                                ? b.lastAccuracy
+                                : b.bestAccuracy;
+                            if (scoreA !== scoreB) return scoreA - scoreB;
+                          }
+                          return b.lastPracticedAt.localeCompare(a.lastPracticedAt);
+                        })
+                        .slice(0, 20)
+                        .map((entry) => {
+                          const meta = searchIndex.lines.find((l) => l.line.id === entry.lineId);
+                          if (!meta) return null;
+                          const hasLastAccuracy =
+                            typeof entry.lastAccuracy === 'number' &&
+                            Number.isFinite(entry.lastAccuracy);
+                          return (
+                            <div
+                              key={`${entry.lineId}:${entry.side}`}
+                              className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-[12.5px]"
+                            >
+                              <div className="min-w-0">
+                                <span
+                                  className="font-semibold"
+                                  style={{ color: meta.volumeAccent }}
+                                >
+                                  {meta.volumeLabel}
+                                </span>
+                                <span className="mx-1.5 text-[#4F5666]" aria-hidden="true">·</span>
+                                <span className="text-[#ECEEF2]">{meta.eventLabel}</span>
+                                <span className="ml-2 text-[11.5px] text-[#7C8699]">
+                                  ({entry.side === 'w' ? 'Blancas' : 'Negras'})
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-3.5 text-[12px]">
+                                <span className="font-mono tabular-nums text-[#8ED0AC]">
+                                  Mejor: {entry.bestAccuracy}%
+                                </span>
+                                {hasLastAccuracy && (
+                                  <span
+                                    className={`font-mono tabular-nums ${
+                                      entry.lastAccuracy < 90 ? 'text-[#E3C17F]' : 'text-[#B8C0CF]'
+                                    }`}
+                                  >
+                                    Última: {entry.lastAccuracy}%
+                                  </span>
+                                )}
+                                <span className="text-[#8F98AB]">
+                                  {formatPracticeDate(entry.lastPracticedAt)}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => startSession(meta.line, entry.side, null, 0)}
+                                  className="rounded border border-white/[0.12] bg-[#1D212A] px-2.5 py-1 text-[11.5px] text-[#ECEEF2] hover:border-[#C9A462]/50"
+                                >
+                                  Repasar
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                    </div>
+                  )}
+                </section>
+              </div>
+            );
+          })()}
         </div>
       </div>
     );
@@ -3642,21 +4059,58 @@ export function TrainView({
               )}
 
               <div className="flex flex-col gap-2 pt-1">
-                {activePracticeKind === 'sm2' && sm2DueCards.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next =
-                        sm2DueCards.find((c) => c.key !== activeSm2Card?.key) ??
-                        sm2DueCards[0];
-                      launchSm2Card(next);
-                    }}
-                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#C9A462] px-3 py-2 text-[12.5px] font-semibold text-[#111317] hover:bg-[#D8B779]"
-                  >
-                    <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
-                    Siguiente tarjeta SM-2 ({sm2DueCards.length})
-                  </button>
-                )}
+                {activePracticeKind === 'sm2' && sm2DueCards.length > 0 && (() => {
+                  const shortCapReached =
+                    sm2ShortCap !== null && sm2ShortCompletedCount >= sm2ShortCap;
+                  if (shortCapReached) {
+                    const remainingBatch = sm2DueCards.filter(
+                      (c) => c.key !== activeSm2Card?.key
+                    );
+                    const nextBatch = remainingBatch.length > 0 ? remainingBatch : sm2DueCards;
+                    const nextCap = Math.min(10, nextBatch.length);
+                    return (
+                      <div className="space-y-2 rounded-md border border-[#5FB88A]/35 bg-[#5FB88A]/10 px-3 py-2.5 text-center text-[12px] text-[#B8D8C6]">
+                        <p className="font-semibold text-[#9ED8B9]">
+                          ¡Tanda corta de {sm2ShortCap} completada!
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => startSm2Queue(nextBatch, nextCap)}
+                          className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#C9A462] px-3 py-1.5 text-[12px] font-semibold text-[#111317] hover:bg-[#D8B779]"
+                        >
+                          <Zap className="h-3.5 w-3.5" aria-hidden="true" />
+                          Otra tanda corta ({nextCap})
+                        </button>
+                      </div>
+                    );
+                  }
+                  const nextCandidate =
+                    sm2DueCards.find(
+                      (c) =>
+                        c.key !== activeSm2Card?.key &&
+                        !sm2ShortSeenKeysRef.current.has(c.key)
+                    ) ??
+                    sm2DueCards.find((c) => c.key !== activeSm2Card?.key) ??
+                    sm2DueCards[0];
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (sm2ShortCap !== null) {
+                          sm2ShortSeenKeysRef.current.add(nextCandidate.key);
+                          setSm2ShortCompletedCount((c) => c + 1);
+                        }
+                        launchSm2Card(nextCandidate);
+                      }}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#C9A462] px-3 py-2 text-[12.5px] font-semibold text-[#111317] hover:bg-[#D8B779]"
+                    >
+                      <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
+                      {sm2ShortCap !== null
+                        ? `Siguiente (${sm2ShortCompletedCount}/${sm2ShortCap})`
+                        : `Siguiente tarjeta SM-2 (${sm2DueCards.length})`}
+                    </button>
+                  );
+                })()}
                 {activePracticeKind === 'sm2' && sm2DueCards.length === 0 && (
                   <div className="rounded-md border border-[#5FB88A]/35 bg-[#5FB88A]/10 px-3 py-2 text-center text-[12px] text-[#B8D8C6]">
                     {sm2CardStats.totalDueReviewsBeforeCap > 0 ||
@@ -3733,11 +4187,23 @@ export function TrainView({
                     ) : feedback.kind === 'correct' || feedback.kind === 'subvariation' ? (
                       <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                     ) : null}
-                    <div className="space-y-0.5">
+                    <div className="min-w-0 flex-1 space-y-0.5">
                       <p className="font-semibold">{feedback.title}</p>
                       {feedback.detail && <p className="text-[12px] opacity-90">{feedback.detail}</p>}
                     </div>
                   </div>
+                  {feedback.kind === 'wrong' && onOpenInStudy && (
+                    <div className="flex justify-end pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => onOpenInStudy(activeLine, currentNode)}
+                        className="inline-flex items-center gap-1.5 rounded border border-[#C9A462]/40 bg-[#C9A462]/12 px-2.5 py-1 text-[11.5px] font-medium text-[#E8D2A7] transition-colors hover:border-[#C9A462]/65 hover:bg-[#C9A462]/20 hover:text-[#F8EFE0]"
+                      >
+                        <BookOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>Ver en Estudio</span>
+                      </button>
+                    </div>
+                  )}
                   {feedback.comments && feedback.comments.length > 0 && (
                     <div className="space-y-1.5 border-t border-white/[0.08] pt-2 text-[12.5px] leading-relaxed text-[#DFE3EC]">
                       {feedback.comments.map((c, idx) => (

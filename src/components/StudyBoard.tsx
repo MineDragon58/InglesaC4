@@ -10,18 +10,25 @@ import {
   Check,
   ExternalLink,
   FlipVertical2,
+  MoreVertical,
   MoveUpRight,
   RotateCcw,
   AlertCircle,
   BookOpen,
   GitBranch,
   PanelLeft,
+  Pencil,
+  Plus,
+  Replace,
   Trash2,
+  Undo2,
+  FileCode2,
 } from 'lucide-react';
 import type { BoardThemeId, PathStep, PositionEntry, PositionRecord } from '../types/database';
 import { getLegalPromotion, getTurnFromFen } from '../lib/chessUtils';
 import { getLineMoveOrderToNode } from '../lib/searchQueryDetector';
 import { BOARD_THEMES, BOARD_THEME_LIST } from '../lib/studyHelpers';
+import type { PendingEditMove } from '../lib/studyEdit';
 
 interface StudyBoardProps {
   currentFen: string;
@@ -50,6 +57,14 @@ interface StudyBoardProps {
   onJumpToEntry?: (entry: PositionEntry) => void;
   canDeleteFromHere?: boolean;
   onDeleteFromHere?: () => void;
+  isEditMode?: boolean;
+  onToggleEditMode?: () => void;
+  pendingEditMove?: PendingEditMove | null;
+  onConfirmAddVariation?: () => void;
+  onConfirmReplaceMove?: () => void;
+  onCancelPendingEditMove?: () => void;
+  canOpenPgn?: boolean;
+  onOpenPgnPreview?: () => void;
 }
 
 interface PendingPromotion {
@@ -92,13 +107,23 @@ export function StudyBoard({
   onJumpToEntry,
   canDeleteFromHere = false,
   onDeleteFromHere,
+  isEditMode = false,
+  onToggleEditMode,
+  pendingEditMove = null,
+  onConfirmAddVariation,
+  onConfirmReplaceMove,
+  onCancelPendingEditMove,
+  canOpenPgn = false,
+  onOpenPgnPreview,
 }: StudyBoardProps) {
   const themeConfig = BOARD_THEMES[boardTheme] ?? BOARD_THEMES.slate;
   const [selectedSquare, setSelectedSquare] = useState<string | null>(null);
   const [copiedFen, setCopiedFen] = useState(false);
   const [pendingPromotion, setPendingPromotion] = useState<PendingPromotion | null>(null);
   const [transpoMenuOpen, setTranspoMenuOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const transpoRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const activeStepRef = useRef<HTMLButtonElement | null>(null);
 
   const transpoSourceRecord = globalPositionRecord ?? positionRecord;
@@ -159,6 +184,24 @@ export function StudyBoard({
   }, [transpoMenuOpen]);
 
   useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMoreMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [moreMenuOpen]);
+
+  useEffect(() => {
     if (activeStepRef.current) {
       activeStepRef.current.scrollIntoView({
         inline: 'nearest',
@@ -168,21 +211,32 @@ export function StudyBoard({
     }
   }, [currentStepIndex]);
 
+  const displayedFen = pendingEditMove ? pendingEditMove.fullFenAfter : currentFen;
   const lastStep = currentStepIndex >= 0 ? path[currentStepIndex] : null;
-  const activeTurn = getTurnFromFen(currentFen);
+  const activeTurn = getTurnFromFen(displayedFen);
 
   const legalMovesFromSelected = useMemo(() => {
-    if (!selectedSquare) return [];
+    if (!selectedSquare || pendingEditMove) return [];
     try {
       const chess = new Chess(currentFen);
       return chess.moves({ square: selectedSquare as Square, verbose: true });
     } catch {
       return [];
     }
-  }, [currentFen, selectedSquare]);
+  }, [currentFen, selectedSquare, pendingEditMove]);
 
   const squareStyles = useMemo(() => {
     const styles: Record<string, React.CSSProperties> = {};
+
+    if (pendingEditMove) {
+      styles[pendingEditMove.from] = {
+        backgroundColor: 'rgba(95, 184, 138, 0.34)',
+      };
+      styles[pendingEditMove.to] = {
+        backgroundColor: 'rgba(95, 184, 138, 0.50)',
+      };
+      return styles;
+    }
 
     if (lastStep) {
       styles[lastStep.from] = {
@@ -210,9 +264,19 @@ export function StudyBoard({
     }
 
     return styles;
-  }, [lastStep, selectedSquare, legalMovesFromSelected]);
+  }, [pendingEditMove, lastStep, selectedSquare, legalMovesFromSelected]);
 
   const continuationArrows = useMemo<Arrow[]>(() => {
+    if (pendingEditMove) {
+      const arrows: Arrow[] = [
+        {
+          startSquare: pendingEditMove.from,
+          endSquare: pendingEditMove.to,
+          color: 'rgba(95, 184, 138, 0.85)',
+        },
+      ];
+      return arrows;
+    }
     if (!showContinuationArrows || !positionRecord.isDocumented) return [];
     return positionRecord.continuations.slice(0, 5).map((cont, idx) => {
       const fromActive =
@@ -229,7 +293,7 @@ export function StudyBoard({
               : 'rgba(125, 162, 214, 0.28)',
       };
     });
-  }, [showContinuationArrows, positionRecord, activeChapterContinuationUcis]);
+  }, [pendingEditMove, showContinuationArrows, positionRecord, activeChapterContinuationUcis]);
 
   const attemptMove = (from: string, to: string): boolean => {
     if (getLegalPromotion(currentFen, from, to)) {
@@ -247,6 +311,7 @@ export function StudyBoard({
   };
 
   const handleSquareClick = ({ square }: SquareHandlerArgs) => {
+    if (pendingEditMove) return;
     if (selectedSquare) {
       if (selectedSquare === square) {
         setSelectedSquare(null);
@@ -294,53 +359,56 @@ export function StudyBoard({
     currentStepIndex < path.length - 1 || positionRecord.continuations.length > 0;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-4 py-4 lg:px-8 lg:py-5">
-      <div className="flex w-full max-w-[700px] flex-col gap-3">
-        {/* Top bar: Tree Drawer toggle + Position status + Turn */}
-        <div className="flex min-h-[30px] flex-wrap items-center justify-between gap-2 text-[12.5px]">
-          <div className="flex flex-wrap items-center gap-2.5">
+    <div className="flex min-h-full w-full flex-col items-center px-3 py-2.5 lg:px-6 lg:py-3">
+      <div className="my-auto flex w-full max-w-[min(660px,calc(100vh-215px))] min-w-0 flex-col gap-2">
+        {/* Top bar: Single clean aligned row (Status left, Turn + Edit Mode right) */}
+        <div className="flex min-h-[32px] w-full min-w-0 flex-wrap items-center justify-between gap-2 text-[12px] sm:flex-nowrap">
+          <div className="flex min-w-0 items-center gap-2 overflow-hidden">
             {onToggleTreeDrawer && (
               <button
                 type="button"
                 onClick={onToggleTreeDrawer}
                 aria-expanded={treeOpen}
-                className={`hidden lg:inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                className={`hidden h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-[12px] font-medium transition-colors lg:inline-flex ${
                   treeOpen
                     ? 'border-[#C9A462]/50 bg-[#C9A462]/14 text-[#F4EBD7]'
                     : 'border-white/[0.1] bg-[#161920] text-[#B8C0CF] hover:border-white/[0.2] hover:text-[#ECEEF2]'
                 }`}
               >
                 <PanelLeft className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Índice de líneas</span>
+                <span>Índice</span>
               </button>
             )}
 
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 items-center gap-1.5">
               {positionRecord.isDocumented ? (
                 <>
                   <BookOpen className="h-3.5 w-3.5 shrink-0 text-[#5FB88A]" aria-hidden="true" />
-                  <span className="font-medium text-[#8ED0AC]">
+                  <span className="shrink-0 font-medium text-[#8ED0AC]">
                     Documentada
                   </span>
-                  <span className="text-[#4F5666]" aria-hidden="true">·</span>
-                  <span className="font-mono text-[12px] tabular-nums text-[#9BA3B4]">
+                  <span className="shrink-0 text-[#4F5666]" aria-hidden="true">·</span>
+                  <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-[#9BA3B4]">
                     {positionRecord.continuations.length}{' '}
                     {positionRecord.continuations.length === 1 ? 'cont.' : 'conts.'}
                   </span>
                   {otherTranspositionEntries.length > 0 && (
                     <>
-                      <span className="text-[#4F5666]" aria-hidden="true">·</span>
-                      <div ref={transpoRef} className="relative">
+                      <span className="shrink-0 text-[#4F5666]" aria-hidden="true">·</span>
+                      <div ref={transpoRef} className="relative shrink-0">
                         <button
                           type="button"
                           onClick={() => setTranspoMenuOpen((v) => !v)}
                           aria-expanded={transpoMenuOpen}
-                          className="inline-flex items-center gap-1 rounded border border-[#7DA2D6]/35 bg-[#7DA2D6]/12 px-2 py-0.5 text-[11.5px] font-medium text-[#A8C4EA] transition-colors hover:border-[#7DA2D6]/60 hover:bg-[#7DA2D6]/20"
+                          title={`Transpone a ${otherTranspositionEntries.length} ${otherTranspositionEntries.length === 1 ? 'variante' : 'variantes'}`}
+                          className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded border border-[#7DA2D6]/35 bg-[#7DA2D6]/12 px-1.5 text-[11px] font-medium text-[#A8C4EA] transition-colors hover:border-[#7DA2D6]/60 hover:bg-[#7DA2D6]/20"
                         >
                           <GitBranch className="h-3 w-3 shrink-0" aria-hidden="true" />
-                          <span>
-                            Transpone a {otherTranspositionEntries.length}{' '}
-                            {otherTranspositionEntries.length === 1 ? 'variante' : 'variantes'}
+                          <span className="hidden xl:inline">
+                            Transpone ({otherTranspositionEntries.length})
+                          </span>
+                          <span className="xl:hidden">
+                            {otherTranspositionEntries.length}
                           </span>
                         </button>
 
@@ -387,7 +455,7 @@ export function StudyBoard({
               ) : (
                 <>
                   <AlertCircle className="h-3.5 w-3.5 shrink-0 text-[#D98C5F]" aria-hidden="true" />
-                  <span className="font-medium text-[#E5A780]">
+                  <span className="truncate font-medium text-[#E5A780]">
                     Fuera de la base
                   </span>
                 </>
@@ -395,20 +463,53 @@ export function StudyBoard({
             </div>
           </div>
 
-          <span className="text-[12px] text-[#8F98AB]">
-            Juegan {activeTurn === 'w' ? 'blancas' : 'negras'}
-          </span>
+          <div className="flex shrink-0 items-center gap-2">
+            <span className="whitespace-nowrap text-[11.5px] text-[#8F98AB]">
+              Juegan {activeTurn === 'w' ? 'blancas' : 'negras'}
+            </span>
+            {onToggleEditMode && (
+              <button
+                type="button"
+                onClick={onToggleEditMode}
+                aria-pressed={isEditMode}
+                title={
+                  isEditMode
+                    ? 'Desactivar Modo Edición para volver al estudio normal'
+                    : 'Activar Modo Edición para añadir variantes, reemplazar jugadas y editar comentarios'
+                }
+                className={`inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-[12px] font-medium transition-colors ${
+                  isEditMode
+                    ? 'border-[#C9A462]/70 bg-[#C9A462]/20 text-[#F6EBD4] shadow-[0_0_0_1px_rgba(201,164,98,0.22)]'
+                    : 'border-white/[0.1] bg-[#161920] text-[#B8C0CF] hover:border-white/[0.22] hover:text-[#ECEEF2]'
+                }`}
+              >
+                <Pencil className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>Modo Edición</span>
+                {isEditMode && (
+                  <span className="rounded bg-[#C9A462]/30 px-1 py-px text-[10px] font-semibold uppercase tracking-wide text-[#FFF3D8]">
+                    ON
+                  </span>
+                )}
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Chessboard Container */}
-        <div className="relative mx-auto aspect-square w-full max-w-[min(660px,calc(100vh-225px))] overflow-hidden rounded-[6px] border border-white/[0.12] bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)]">
+        <div
+          className={`relative aspect-square w-full overflow-hidden rounded-[6px] border bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)] transition-colors ${
+            isEditMode
+              ? 'border-[#C9A462]/55 ring-1 ring-[#C9A462]/25'
+              : 'border-white/[0.12]'
+          }`}
+        >
           <Chessboard
             options={{
               id: 'english-opening-board',
-              position: currentFen,
+              position: displayedFen,
               boardOrientation: orientation,
               showNotation: true,
-              allowDragging: true,
+              allowDragging: !pendingEditMove,
               allowDrawingArrows: true,
               animationDurationInMs: 160,
               arrows: continuationArrows,
@@ -474,8 +575,86 @@ export function StudyBoard({
           )}
         </div>
 
-        {/* Undocumented Position Quick Recovery */}
-        {!positionRecord.isDocumented && currentStepIndex > lastDocumentedIndex && (
+        {/* Pending Edit Move Quick Action Bar (only when Modo Edición is ON) */}
+        {isEditMode && pendingEditMove && (
+          <div
+            role="region"
+            aria-label="Opciones para la jugada fuera de teoría"
+            className="flex flex-col gap-2.5 rounded-md border border-[#C9A462]/45 bg-[#1B1F27] px-3.5 py-3 text-[12.5px] shadow-lg"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0 space-y-0.5">
+                <p className="font-medium text-[#F4EBD7]">
+                  Jugada{' '}
+                  <span className="font-mono font-semibold text-[#8ED0AC]">
+                    {pendingEditMove.turn === 'w'
+                      ? `${pendingEditMove.moveNumber}. ${pendingEditMove.san}`
+                      : `${pendingEditMove.moveNumber}... ${pendingEditMove.san}`}
+                  </span>{' '}
+                  no está en la teoría guardada
+                </p>
+                {pendingEditMove.replaceTarget && pendingEditMove.replaceTarget.descendantsCount > 0 && (
+                  <p className="text-[11.5px] text-[#E5B89B]">
+                    Si reemplazas{' '}
+                    <span className="font-mono font-medium">
+                      {pendingEditMove.replaceTarget.moveLabel}
+                    </span>
+                    , se borrarán sus{' '}
+                    {pendingEditMove.replaceTarget.descendantsCount}{' '}
+                    {pendingEditMove.replaceTarget.descendantsCount === 1
+                      ? 'jugada posterior'
+                      : 'jugadas posteriores'}
+                    .
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {onConfirmAddVariation && (
+                <button
+                  type="button"
+                  onClick={onConfirmAddVariation}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[#5FB88A]/55 bg-[#2A6F4E] px-3 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-[#32815B]"
+                >
+                  <Plus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    {pendingEditMove.replaceTarget
+                      ? 'Añadir como nueva variante'
+                      : 'Añadir jugada a la línea'}
+                  </span>
+                </button>
+              )}
+
+              {pendingEditMove.replaceTarget && onConfirmReplaceMove && (
+                <button
+                  type="button"
+                  onClick={onConfirmReplaceMove}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[#D98C5F]/55 bg-[#D98C5F]/18 px-3 py-1.5 text-[12px] font-medium text-[#F5D3BD] transition-colors hover:bg-[#D98C5F]/28"
+                >
+                  <Replace className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    Reemplazar jugada actual ({pendingEditMove.replaceTarget.moveLabel})
+                  </span>
+                </button>
+              )}
+
+              {onCancelPendingEditMove && (
+                <button
+                  type="button"
+                  onClick={onCancelPendingEditMove}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.12] bg-[#232833] px-3 py-1.5 text-[12px] font-medium text-[#C8D0DF] transition-colors hover:bg-[#2D3341] hover:text-white"
+                >
+                  <Undo2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Deshacer</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Undocumented Position Quick Recovery (normal study mode) */}
+        {!isEditMode && !positionRecord.isDocumented && currentStepIndex > lastDocumentedIndex && (
           <div className="flex items-center justify-between gap-3 rounded-md border border-[#D98C5F]/25 bg-[#D98C5F]/[0.08] px-3.5 py-2 text-[12.5px]">
             <span className="text-[#E5B89B]">
               Exploración libre: esta línea se desvió de los libros cargados.
@@ -532,18 +711,23 @@ export function StudyBoard({
           })}
         </div>
 
-        {/* Transport Controls */}
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1">
+        {/* Single compact minimal toolbar matching the board width */}
+        <div className="flex h-10 w-full min-w-0 items-center justify-between gap-2">
+          {/* Left: Unified navigation cluster (ghost buttons, no individual boxes) */}
+          <div
+            role="group"
+            aria-label="Navegación de jugadas"
+            className="flex shrink-0 items-center rounded-md bg-white/[0.025] p-0.5"
+          >
             <button
               type="button"
               onClick={onGoFirst}
               disabled={currentStepIndex < 0}
               title="Inicio (Home)"
               aria-label="Ir al inicio"
-              className="flex h-9 w-9 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#C8D0DF] transition-colors hover:bg-[#20242E] disabled:opacity-35 disabled:hover:bg-[#161920]"
+              className="flex h-8 w-8 items-center justify-center rounded text-[#9BA3B4] transition-colors hover:bg-white/[0.08] hover:text-[#ECEEF2] disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-[#9BA3B4]"
             >
-              <ChevronsLeft className="h-4 w-4" />
+              <ChevronsLeft className="h-[17px] w-[17px]" strokeWidth={1.85} />
             </button>
             <button
               type="button"
@@ -551,9 +735,9 @@ export function StudyBoard({
               disabled={currentStepIndex < 0}
               title="Jugada anterior (←)"
               aria-label="Jugada anterior"
-              className="flex h-9 w-11 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#C8D0DF] transition-colors hover:bg-[#20242E] disabled:opacity-35 disabled:hover:bg-[#161920]"
+              className="flex h-8 w-9 items-center justify-center rounded text-[#B8C0CF] transition-colors hover:bg-white/[0.08] hover:text-[#ECEEF2] disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-[#B8C0CF]"
             >
-              <ChevronLeft className="h-4 w-4" />
+              <ChevronLeft className="h-[18px] w-[18px]" strokeWidth={2} />
             </button>
             <button
               type="button"
@@ -561,9 +745,9 @@ export function StudyBoard({
               disabled={!canGoForward}
               title="Jugada siguiente (→)"
               aria-label="Jugada siguiente"
-              className="flex h-9 w-11 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#C8D0DF] transition-colors hover:bg-[#20242E] disabled:opacity-35 disabled:hover:bg-[#161920]"
+              className="flex h-8 w-9 items-center justify-center rounded text-[#B8C0CF] transition-colors hover:bg-white/[0.08] hover:text-[#ECEEF2] disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-[#B8C0CF]"
             >
-              <ChevronRight className="h-4 w-4" />
+              <ChevronRight className="h-[18px] w-[18px]" strokeWidth={2} />
             </button>
             <button
               type="button"
@@ -571,114 +755,190 @@ export function StudyBoard({
               disabled={currentStepIndex >= path.length - 1}
               title="Final de línea (End)"
               aria-label="Ir al final de la línea"
-              className="flex h-9 w-9 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#C8D0DF] transition-colors hover:bg-[#20242E] disabled:opacity-35 disabled:hover:bg-[#161920]"
+              className="flex h-8 w-8 items-center justify-center rounded text-[#9BA3B4] transition-colors hover:bg-white/[0.08] hover:text-[#ECEEF2] disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-[#9BA3B4]"
             >
-              <ChevronsRight className="h-4 w-4" />
+              <ChevronsRight className="h-[17px] w-[17px]" strokeWidth={1.85} />
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
-            {onChangeBoardTheme && (
-              <div
-                role="group"
-                aria-label="Tema del tablero"
-                className="inline-flex h-9 items-center gap-1 rounded-md border border-white/[0.08] bg-[#161920] px-1.5"
-              >
-                {BOARD_THEME_LIST.map((t) => {
-                  const active = boardTheme === t.id;
-                  return (
-                    <button
-                      key={t.id}
-                      type="button"
-                      onClick={() => onChangeBoardTheme(t.id)}
-                      title={`Tablero: ${t.label}`}
-                      aria-label={`Tema ${t.label}`}
-                      aria-pressed={active}
-                      className={`h-5 w-5 overflow-hidden rounded-[3px] border transition-transform ${
-                        active
-                          ? 'scale-105 border-[#C9A462] ring-1 ring-[#C9A462]/60'
-                          : 'border-white/[0.15] opacity-75 hover:opacity-100'
-                      }`}
-                    >
-                      <span className="grid h-full w-full grid-cols-2 grid-rows-2">
-                        <span style={{ backgroundColor: t.lightSquare }} />
-                        <span style={{ backgroundColor: t.darkSquare }} />
-                        <span style={{ backgroundColor: t.darkSquare }} />
-                        <span style={{ backgroundColor: t.lightSquare }} />
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+          {/* Right: Quick study utilities + overflow menu */}
+          <div className="flex shrink-0 items-center gap-0.5">
             <button
               type="button"
               onClick={onToggleContinuationArrows}
-              title="Mostrar u ocultar flechas de continuaciones documentadas"
-              className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-[12px] font-medium transition-colors ${
+              aria-pressed={showContinuationArrows}
+              title={
                 showContinuationArrows
-                  ? 'border-[#C9A462]/45 bg-[#C9A462]/14 text-[#E6CE9E]'
-                  : 'border-white/[0.08] bg-[#161920] text-[#9BA3B4] hover:bg-[#20242E] hover:text-[#ECEEF2]'
+                  ? 'Ocultar flechas de continuaciones documentadas'
+                  : 'Mostrar flechas de continuaciones documentadas'
+              }
+              className={`inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-[12px] font-medium transition-colors ${
+                showContinuationArrows
+                  ? 'bg-[#C9A462]/15 text-[#E5CB98] hover:bg-[#C9A462]/22'
+                  : 'text-[#8F98AB] hover:bg-white/[0.07] hover:text-[#ECEEF2]'
               }`}
             >
-              <MoveUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+              <MoveUpRight className="h-4 w-4 shrink-0" aria-hidden="true" />
               <span className="hidden sm:inline">Flechas</span>
             </button>
+
             <button
               type="button"
               onClick={onToggleOrientation}
-              title="Invertir tablero (F)"
-              aria-label="Invertir tablero"
-              className="flex h-9 w-9 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#9BA3B4] transition-colors hover:bg-[#20242E] hover:text-[#ECEEF2]"
+              title="Girar tablero (F)"
+              aria-label="Girar tablero"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[#8F98AB] transition-colors hover:bg-white/[0.07] hover:text-[#ECEEF2]"
             >
-              <FlipVertical2 className="h-4 w-4" />
+              <FlipVertical2 className="h-4 w-4" aria-hidden="true" />
             </button>
-            <button
-              type="button"
-              onClick={handleCopyFen}
-              title="Copiar FEN de la posición actual"
-              className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.08] bg-[#161920] px-2.5 text-[12px] font-medium text-[#9BA3B4] transition-colors hover:bg-[#20242E] hover:text-[#ECEEF2]"
-            >
-              {copiedFen ? (
-                <>
-                  <Check className="h-3.5 w-3.5 text-[#5FB88A]" aria-hidden="true" />
-                  <span className="text-[#8ED0AC]">Copiado</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span className="hidden sm:inline">FEN</span>
-                </>
-              )}
-            </button>
-            <a
-              href={`https://lichess.org/analysis/${currentFen.trim().replace(/\s+/g, '_')}`}
-              target="_blank"
-              rel="noopener noreferrer"
-              title="Abrir esta posición en el análisis de Lichess"
-              className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.08] bg-[#161920] px-2.5 text-[12px] font-medium text-[#9BA3B4] transition-colors hover:border-[#C9A462]/45 hover:bg-[#20242E] hover:text-[#ECEEF2]"
-            >
-              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Abrir en Lichess</span>
-            </a>
-            {onDeleteFromHere && (
+
+            <div ref={moreMenuRef} className="relative shrink-0">
               <button
                 type="button"
-                onClick={onDeleteFromHere}
-                disabled={!canDeleteFromHere}
-                title={
-                  canDeleteFromHere
-                    ? 'Eliminar desde aquí (esta jugada y las siguientes)'
-                    : 'No se puede eliminar la posición inicial'
-                }
-                aria-label="Eliminar desde aquí"
-                className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.08] bg-[#161920] px-2.5 text-[12px] font-medium text-[#9BA3B4] transition-colors hover:border-[#E06C65]/50 hover:bg-[#E06C65]/12 hover:text-[#F09B95] disabled:opacity-35 disabled:hover:border-white/[0.08] disabled:hover:bg-[#161920] disabled:hover:text-[#9BA3B4]"
+                onClick={() => setMoreMenuOpen((v) => !v)}
+                aria-haspopup="menu"
+                aria-expanded={moreMenuOpen}
+                title="Más opciones"
+                aria-label="Más opciones"
+                className={`flex h-8 w-8 items-center justify-center rounded-md transition-colors ${
+                  moreMenuOpen
+                    ? 'bg-white/[0.1] text-[#ECEEF2]'
+                    : 'text-[#8F98AB] hover:bg-white/[0.07] hover:text-[#ECEEF2]'
+                }`}
               >
-                <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span className="hidden xl:inline">Eliminar desde aquí</span>
-                <span className="hidden sm:inline xl:hidden">Eliminar</span>
+                <MoreVertical className="h-4 w-4" aria-hidden="true" />
               </button>
-            )}
+
+              {moreMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Opciones del tablero"
+                  className="absolute bottom-full right-0 z-30 mb-1.5 w-[228px] overflow-hidden rounded-lg border border-white/[0.12] bg-[#171B23] py-1.5 shadow-[0_18px_48px_-12px_rgba(0,0,0,0.85)]"
+                >
+                  {/* Board theme swatches */}
+                  {onChangeBoardTheme && (
+                    <div className="px-3 pb-2 pt-1">
+                      <span className="mb-1.5 block text-[10.5px] font-medium uppercase tracking-[0.06em] text-[#7D8698]">
+                        Tema del tablero
+                      </span>
+                      <div
+                        role="group"
+                        aria-label="Tema del tablero"
+                        className="flex items-center gap-2"
+                      >
+                        {BOARD_THEME_LIST.map((t) => {
+                          const active = boardTheme === t.id;
+                          return (
+                            <button
+                              key={t.id}
+                              type="button"
+                              onClick={() => onChangeBoardTheme(t.id)}
+                              title={`Tablero: ${t.label}`}
+                              aria-label={`Tema ${t.label}`}
+                              aria-pressed={active}
+                              className={`flex flex-1 items-center justify-center gap-1.5 rounded-md px-1.5 py-1.5 transition-colors ${
+                                active
+                                  ? 'bg-[#C9A462]/15 ring-1 ring-[#C9A462]/60'
+                                  : 'bg-white/[0.03] hover:bg-white/[0.08]'
+                              }`}
+                            >
+                              <span className="grid h-4 w-4 shrink-0 grid-cols-2 grid-rows-2 overflow-hidden rounded-[2px] border border-white/[0.14]">
+                                <span style={{ backgroundColor: t.lightSquare }} />
+                                <span style={{ backgroundColor: t.darkSquare }} />
+                                <span style={{ backgroundColor: t.darkSquare }} />
+                                <span style={{ backgroundColor: t.lightSquare }} />
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {onChangeBoardTheme && (
+                    <div className="my-1 border-t border-white/[0.07]" role="separator" />
+                  )}
+
+                  {/* Tools */}
+                  <div className="flex flex-col py-0.5">
+                    <a
+                      role="menuitem"
+                      href={`https://lichess.org/analysis/${currentFen.trim().replace(/\s+/g, '_')}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => setMoreMenuOpen(false)}
+                      title="Abrir esta posición en el análisis de Lichess"
+                      className="flex w-full items-center gap-2.5 px-3 py-2 text-[12.5px] font-medium text-[#C8D0DF] transition-colors hover:bg-white/[0.06] hover:text-[#ECEEF2]"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5 shrink-0 text-[#8F98AB]" aria-hidden="true" />
+                      <span>Abrir en Lichess</span>
+                    </a>
+
+                    {onOpenPgnPreview && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={!canOpenPgn}
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          onOpenPgnPreview();
+                        }}
+                        title="Ver, copiar o descargar el PGN actualizado de este capítulo"
+                        className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-[12.5px] font-medium text-[#C8D0DF] transition-colors hover:bg-white/[0.06] hover:text-[#ECEEF2] disabled:opacity-35 disabled:hover:bg-transparent"
+                      >
+                        <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[#8F98AB]" aria-hidden="true" />
+                        <span>Copiar PGN</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={handleCopyFen}
+                      title="Copiar FEN de la posición actual"
+                      className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-[12.5px] font-medium text-[#C8D0DF] transition-colors hover:bg-white/[0.06] hover:text-[#ECEEF2]"
+                    >
+                      {copiedFen ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 shrink-0 text-[#5FB88A]" aria-hidden="true" />
+                          <span className="text-[#8ED0AC]">FEN copiado</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5 shrink-0 text-[#8F98AB]" aria-hidden="true" />
+                          <span>Copiar FEN</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  {/* Danger zone */}
+                  {onDeleteFromHere && (
+                    <>
+                      <div className="my-1 border-t border-white/[0.07]" role="separator" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={!canDeleteFromHere}
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          onDeleteFromHere();
+                        }}
+                        title={
+                          canDeleteFromHere
+                            ? 'Eliminar desde aquí (esta jugada y las siguientes)'
+                            : 'No se puede eliminar la posición inicial'
+                        }
+                        className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-[12.5px] font-medium text-[#E58A84] transition-colors hover:bg-[#E06C65]/12 hover:text-[#F4A6A0] disabled:text-[#6B7280] disabled:opacity-45 disabled:hover:bg-transparent"
+                      >
+                        <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>Eliminar</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </div>

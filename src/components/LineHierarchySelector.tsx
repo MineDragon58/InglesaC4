@@ -348,12 +348,6 @@ export function LineHierarchySelector({
   const renameTitleInputRef = useRef<HTMLInputElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
-  const sourceMap = useMemo(() => {
-    const map = new Map<string, BookSource>();
-    for (const s of sources) map.set(s.id, s);
-    return map;
-  }, [sources]);
-
   const hierarchy = useMemo(
     () => buildHierarchyGroups(visibleLines, sources),
     [visibleLines, sources]
@@ -645,20 +639,27 @@ export function LineHierarchySelector({
     );
   }
 
-  const currentSource = currentLine ? sourceMap.get(currentLine.sourceId) : undefined;
   const currentTitle = currentLine ? getLineDisplayLabel(currentLine) : 'Elegir capítulo o línea';
 
   return (
-    <div ref={containerRef} className="space-y-1.5">
+    <div ref={containerRef} className="space-y-1">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] font-medium text-[#8F98AB]">
+        <span className="min-w-0 truncate text-[11px] font-medium text-[#8F98AB]">
           Capítulo / línea ({visibleLines.length})
+          {currentLine && (
+            <>
+              <span className="mx-1 text-[#4F5666]" aria-hidden="true">·</span>
+              <span className="font-mono text-[10.5px] font-normal tabular-nums text-[#7C8699]">
+                {currentLine.stats.totalMoves} jug.
+              </span>
+            </>
+          )}
         </span>
         {isOpen && (
           <button
             type="button"
             onClick={() => setIsOpen(false)}
-            className="text-[10.5px] text-[#8F98AB] transition-colors hover:text-[#ECEEF2]"
+            className="shrink-0 text-[10.5px] text-[#8F98AB] transition-colors hover:text-[#ECEEF2]"
           >
             Cerrar
           </button>
@@ -687,28 +688,6 @@ export function LineHierarchySelector({
           aria-hidden="true"
         />
       </button>
-
-      {/* Quiet metadata summary under trigger */}
-      {currentLine && !isOpen && (
-        <button
-          type="button"
-          onClick={() => onSelectLine(currentLine)}
-          className="flex w-full items-center gap-1.5 text-left text-[11px] text-[#8F98AB] transition-colors hover:text-[#C9A462]"
-        >
-          <span
-            className="shrink-0 font-semibold"
-            style={{ color: currentSource?.accentColor }}
-          >
-            {currentSource?.shortLabel ?? currentLine.sourceId}
-          </span>
-          <span className="text-[#4F5666]" aria-hidden="true">·</span>
-          <span className="min-w-0 truncate">{currentLine.provenance.chapter}</span>
-          <span className="text-[#4F5666]" aria-hidden="true">·</span>
-          <span className="shrink-0 font-mono tabular-nums">
-            {currentLine.stats.totalMoves} jug.
-          </span>
-        </button>
-      )}
 
       {/* Inline Collapsible Hierarchical Tree (bounded height so move table stays visible below) */}
       {isOpen && (

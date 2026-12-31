@@ -31,7 +31,7 @@ import {
   queryPosition,
   variationNodesToPath,
 } from './lib/databaseIndex';
-import { findNodePathInLine, parsePgnText } from './lib/pgnParser';
+import { exportLineToPgn, findNodePathInLine, parsePgnText } from './lib/pgnParser';
 import { mergeLinesByChapter, resolveTargetInUnifiedLines } from './lib/chapterTreeMerger';
 import { promoteVariationInDatabaseLines } from './lib/promoteVariation';
 import {
@@ -39,6 +39,13 @@ import {
   deleteVariationFromDatabaseLines,
   findNodeWithContext,
 } from './lib/deleteVariation';
+import {
+  addVariationMoveInDatabaseLines,
+  getNextMoveToReplace,
+  replaceNextMoveInDatabaseLines,
+  updateNodeCommentInDatabaseLines,
+  type PendingEditMove,
+} from './lib/studyEdit';
 import { prioritizePositionRecordForActiveLine } from './lib/studyContinuationPriority';
 import {
   deleteMyGameAsync,
@@ -105,6 +112,10 @@ export default function App() {
     descendantsCount: number;
     totalCount: number;
   } | null>(null);
+  const [isEditMode, setIsEditMode] = useState<boolean>(false);
+  const [pendingEditMove, setPendingEditMove] = useState<PendingEditMove | null>(null);
+  const [pgnPreviewOpen, setPgnPreviewOpen] = useState<boolean>(false);
+  const [copiedPgn, setCopiedPgn] = useState<boolean>(false);
   const [mobilePane, setMobilePane] = useState<MobilePane>('board');
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [trainLaunchTarget, setTrainLaunchTarget] = useState<TrainLaunchTarget | null>(null);
@@ -393,6 +404,7 @@ export default function App() {
     const nodePath = findNodePathInLine(line, node.id);
     if (!nodePath) return;
     const steps = variationNodesToPath(nodePath);
+    setPendingEditMove(null);
     setStartingFen(line.startingFen);
     setPath(steps);
     setCurrentStepIndex(steps.length - 1);
@@ -404,6 +416,7 @@ export default function App() {
   };
 
   const handleSelectLineRoot = (line: ImportedLine) => {
+    setPendingEditMove(null);
     setStartingFen(line.startingFen);
     setPath([]);
     setCurrentStepIndex(-1);
@@ -414,9 +427,23 @@ export default function App() {
     recordLastOpened(line.id, null);
   };
 
+  const handleToggleEditMode = useCallback(() => {
+    setIsEditMode((prev) => {
+      if (prev) {
+        setPendingEditMove(null);
+      }
+      return !prev;
+    });
+  }, []);
+
   const handleMakeMove = useCallback(
     (from: string, to: string, promotion?: string): boolean => {
       try {
+        // When a pending edit move is awaiting confirmation, ignore board drags until resolved
+        if (pendingEditMove) {
+          return false;
+        }
+
         const chess = new Chess(currentFen);
         const moved = chess.move({
           from,
@@ -435,6 +462,80 @@ export default function App() {
           syncActiveNodeForStep(path, currentStepIndex + 1);
           setSequenceError(null);
           return true;
+        }
+
+        // Edit Mode: check against the active line's direct children first
+        if (isEditMode) {
+          const targetLine =
+            activeLine ??
+            positionRecord.arrivingEntries[0]?.line ??
+            unifiedStudyLines[0] ??
+            null;
+
+          if (!targetLine) {
+            showToast('Importa o abre un capítulo para poder editar jugadas.');
+            return false;
+          }
+
+          // Determine parent context inside targetLine
+          const parentCtx = activeNodeId ? findNodeWithContext(targetLine, activeNodeId) : null;
+          const parentNodeId = parentCtx ? parentCtx.node.id : null;
+          const parentUciPath = parentCtx ? parentCtx.uciPath : [];
+          const directSiblings = parentCtx
+            ? parentCtx.node.children
+            : currentStepIndex === -1
+              ? targetLine.rootNodes
+              : null;
+
+          // If this move already exists as a direct child in the active chapter, advance into it
+          if (directSiblings) {
+            const existingChild = directSiblings.find((c) => c.uci === uci);
+            if (existingChild) {
+              const nodePath = findNodePathInLine(targetLine, existingChild.id);
+              if (nodePath) {
+                const steps = variationNodesToPath(nodePath);
+                setStartingFen(targetLine.startingFen);
+                setPath(steps);
+                setCurrentStepIndex(steps.length - 1);
+                setActiveNodeId(existingChild.id);
+                setActiveLineId(targetLine.id);
+                setSequenceError(null);
+                recordLastOpened(targetLine.id, existingChild.id);
+                return true;
+              }
+            }
+          }
+
+          // If we are anchored to a valid documented position in targetLine, open quick-action bar
+          if (parentCtx || currentStepIndex === -1) {
+            const replaceTarget = getNextMoveToReplace(
+              targetLine,
+              parentNodeId,
+              nextQueued?.nodeId ?? null
+            );
+            setPendingEditMove({
+              san: moved.san,
+              uci,
+              from: moved.from,
+              to: moved.to,
+              promotion: moved.promotion,
+              fenBefore: normalizeFen(moved.before),
+              fenAfter: normalizeFen(moved.after),
+              fullFenAfter: moved.after,
+              moveNumber,
+              turn,
+              ply: currentStepIndex + 2,
+              parentNodeId,
+              parentUciPath,
+              parentLineId: targetLine.id,
+              replaceTarget,
+            });
+            setSequenceError(null);
+            return true;
+          }
+
+          showToast('Vuelve a una posición documentada del capítulo para insertar jugadas.');
+          return false;
         }
 
         // Check if this move matches a documented continuation from the current FEN
@@ -480,7 +581,160 @@ export default function App() {
         return false;
       }
     },
-    [currentFen, path, currentStepIndex, positionRecord, activeNodeId, syncActiveNodeForStep, index]
+    [
+      pendingEditMove,
+      currentFen,
+      path,
+      currentStepIndex,
+      isEditMode,
+      activeLine,
+      unifiedStudyLines,
+      positionRecord,
+      activeNodeId,
+      syncActiveNodeForStep,
+      recordLastOpened,
+      showToast,
+      index,
+    ]
+  );
+
+  const handleConfirmAddVariation = useCallback(() => {
+    if (!pendingEditMove) return;
+    const targetLine =
+      unifiedStudyLines.find((l) => l.id === pendingEditMove.parentLineId) ??
+      db.lines.find((l) => l.id === pendingEditMove.parentLineId) ??
+      activeLine;
+    if (!targetLine) {
+      setPendingEditMove(null);
+      return;
+    }
+
+    const res = addVariationMoveInDatabaseLines({
+      dbLines: db.lines,
+      unifiedLine: targetLine,
+      parentUciPath: pendingEditMove.parentUciPath,
+      moveData: pendingEditMove,
+    });
+
+    setPendingEditMove(null);
+
+    if (res.changed) {
+      setDb((prev) => ({
+        ...prev,
+        lines: res.nextDbLines,
+      }));
+    }
+
+    const nextLine = res.nextUnifiedLine ?? targetLine;
+    if (res.insertedNode) {
+      const nodePath = findNodePathInLine(nextLine, res.insertedNode.id);
+      if (nodePath) {
+        const steps = variationNodesToPath(nodePath);
+        setStartingFen(nextLine.startingFen);
+        setPath(steps);
+        setCurrentStepIndex(steps.length - 1);
+        setActiveNodeId(res.insertedNode.id);
+        setActiveLineId(nextLine.id);
+        recordLastOpened(nextLine.id, res.insertedNode.id);
+      }
+    }
+
+    const moveLabel =
+      pendingEditMove.turn === 'w'
+        ? `${pendingEditMove.moveNumber}. ${pendingEditMove.san}`
+        : `${pendingEditMove.moveNumber}... ${pendingEditMove.san}`;
+    showToast(
+      res.alreadyExisted
+        ? `La jugada ${moveLabel} ya existía en esta variante.`
+        : `Variante ${moveLabel} añadida y guardada.`
+    );
+  }, [pendingEditMove, unifiedStudyLines, db.lines, activeLine, recordLastOpened, showToast]);
+
+  const handleConfirmReplaceMove = useCallback(() => {
+    if (!pendingEditMove || !pendingEditMove.replaceTarget) return;
+    const targetLine =
+      unifiedStudyLines.find((l) => l.id === pendingEditMove.parentLineId) ??
+      db.lines.find((l) => l.id === pendingEditMove.parentLineId) ??
+      activeLine;
+    if (!targetLine) {
+      setPendingEditMove(null);
+      return;
+    }
+
+    const res = replaceNextMoveInDatabaseLines({
+      dbLines: db.lines,
+      unifiedLine: targetLine,
+      parentUciPath: pendingEditMove.parentUciPath,
+      replaceUci: pendingEditMove.replaceTarget.uci,
+      moveData: pendingEditMove,
+      sm2Records,
+    });
+
+    setPendingEditMove(null);
+
+    if (!res.changed) return;
+
+    setDb((prev) => ({
+      ...prev,
+      lines: res.nextDbLines,
+    }));
+
+    if (res.orphanedSm2Keys.length > 0) {
+      setSm2Records((prev) => {
+        const next = { ...prev };
+        for (const k of res.orphanedSm2Keys) delete next[k];
+        return next;
+      });
+      void deleteSm2RecordsByKeysAsync(res.orphanedSm2Keys);
+    }
+
+    const nextLine = res.nextUnifiedLine ?? targetLine;
+    if (res.replacedNode) {
+      const nodePath = findNodePathInLine(nextLine, res.replacedNode.id);
+      if (nodePath) {
+        const steps = variationNodesToPath(nodePath);
+        setStartingFen(nextLine.startingFen);
+        setPath(steps);
+        setCurrentStepIndex(steps.length - 1);
+        setActiveNodeId(res.replacedNode.id);
+        setActiveLineId(nextLine.id);
+        recordLastOpened(nextLine.id, res.replacedNode.id);
+      }
+    }
+
+    const moveLabel =
+      pendingEditMove.turn === 'w'
+        ? `${pendingEditMove.moveNumber}. ${pendingEditMove.san}`
+        : `${pendingEditMove.moveNumber}... ${pendingEditMove.san}`;
+    const droppedNote =
+      res.droppedDescendantsCount > 0
+        ? ` (${res.droppedDescendantsCount} ${res.droppedDescendantsCount === 1 ? 'jugada posterior borrada' : 'jugadas posteriores borradas'})`
+        : '';
+    showToast(
+      `Reemplazada ${pendingEditMove.replaceTarget.moveLabel} por ${moveLabel}${droppedNote}.`
+    );
+  }, [pendingEditMove, unifiedStudyLines, db.lines, activeLine, sm2Records, recordLastOpened, showToast]);
+
+  const handleCancelPendingEditMove = useCallback(() => {
+    setPendingEditMove(null);
+  }, []);
+
+  const handleUpdateNodeComment = useCallback(
+    (nodeId: string, line: ImportedLine, newComment: string) => {
+      const res = updateNodeCommentInDatabaseLines({
+        dbLines: db.lines,
+        unifiedLine: line,
+        targetNodeId: nodeId,
+        newComment,
+      });
+      if (!res.changed) return;
+      setDb((prev) => ({
+        ...prev,
+        lines: res.nextDbLines,
+      }));
+      showToast(newComment.trim() ? 'Comentario guardado.' : 'Comentario eliminado.');
+    },
+    [db.lines, showToast]
   );
 
   const handlePlayContinuation = (cont: ContinuationGroup) => {
@@ -563,6 +817,7 @@ export default function App() {
 
   const handleGoToStep = useCallback(
     (stepIdx: number) => {
+      setPendingEditMove(null);
       const clamped = Math.max(-1, Math.min(path.length - 1, stepIdx));
       setCurrentStepIndex(clamped);
       syncActiveNodeForStep(path, clamped);
@@ -618,10 +873,26 @@ export default function App() {
         return;
       }
 
+      if (pgnPreviewOpen) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setPgnPreviewOpen(false);
+        }
+        return;
+      }
+
       if (pendingDeleteTarget) {
         if (e.key === 'Escape') {
           e.preventDefault();
           setPendingDeleteTarget(null);
+        }
+        return;
+      }
+
+      if (pendingEditMove) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setPendingEditMove(null);
         }
         return;
       }
@@ -646,7 +917,16 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeView, pendingDeleteTarget, handleGoBack, handleGoForward, handleGoFirst, handleGoEnd]);
+  }, [
+    activeView,
+    pgnPreviewOpen,
+    pendingDeleteTarget,
+    pendingEditMove,
+    handleGoBack,
+    handleGoForward,
+    handleGoFirst,
+    handleGoEnd,
+  ]);
 
   // Import / Edit / Delete actions
   const handleImportLines = (newLines: ImportedLine[]) => {
@@ -823,7 +1103,7 @@ export default function App() {
   const handleRequestDeleteFromHere = useCallback(
     (node: VariationNode, line: ImportedLine) => {
       const { totalMoves, descendantsCount } = countSubtreeMoves(node);
-      if (descendantsCount === 0) {
+      if (descendantsCount === 0 && !isEditMode) {
         executeDeleteFromHere(node, line);
         return;
       }
@@ -839,7 +1119,7 @@ export default function App() {
         totalCount: totalMoves,
       });
     },
-    [executeDeleteFromHere]
+    [executeDeleteFromHere, isEditMode]
   );
 
   const canDeleteCurrentMove = useMemo(() => {
@@ -1532,7 +1812,7 @@ export default function App() {
           [
             { id: 'home', label: 'Inicio' },
             { id: 'study', label: 'Estudio' },
-            { id: 'search', label: 'Buscar' },
+            { id: 'search', label: 'Repertorio' },
             { id: 'train', label: 'Entrenar' },
             { id: 'practice', label: 'IA' },
             { id: 'my-games', label: 'Partidas' },
@@ -1676,6 +1956,17 @@ export default function App() {
                 onJumpToEntry={handleJumpToEntry}
                 canDeleteFromHere={canDeleteCurrentMove}
                 onDeleteFromHere={handleDeleteCurrentMoveFromBar}
+                isEditMode={isEditMode}
+                onToggleEditMode={handleToggleEditMode}
+                pendingEditMove={pendingEditMove}
+                onConfirmAddVariation={handleConfirmAddVariation}
+                onConfirmReplaceMove={handleConfirmReplaceMove}
+                onCancelPendingEditMove={handleCancelPendingEditMove}
+                canOpenPgn={Boolean(activeLine)}
+                onOpenPgnPreview={() => {
+                  setCopiedPgn(false);
+                  setPgnPreviewOpen(true);
+                }}
               />
             </section>
 
@@ -1701,6 +1992,13 @@ export default function App() {
                 onJumpToEntry={handleJumpToEntry}
                 onUpdateLineProvenance={handleUpdateLineProvenance}
                 onPromoteVariation={handlePromoteVariation}
+                isEditMode={isEditMode}
+                onUpdateNodeComment={handleUpdateNodeComment}
+                onRequestDeleteFromHere={handleRequestDeleteFromHere}
+                onOpenPgnPreview={() => {
+                  setCopiedPgn(false);
+                  setPgnPreviewOpen(true);
+                }}
               />
             </div>
           </main>
@@ -1855,12 +2153,16 @@ export default function App() {
               Eliminar desde aquí
             </h2>
             <p className="mt-2 text-[13.5px] leading-relaxed text-[#C8D0DF]">
-              {pendingDeleteTarget.descendantsCount === 1
-                ? `¿Eliminar la jugada ${pendingDeleteTarget.moveLabel} y la jugada siguiente?`
-                : `¿Eliminar la jugada ${pendingDeleteTarget.moveLabel} y las ${pendingDeleteTarget.descendantsCount} siguientes?`}
+              {pendingDeleteTarget.descendantsCount === 0
+                ? `¿Eliminar la jugada ${pendingDeleteTarget.moveLabel}?`
+                : pendingDeleteTarget.descendantsCount === 1
+                  ? `¿Eliminar la jugada ${pendingDeleteTarget.moveLabel} y la jugada siguiente?`
+                  : `¿Eliminar la jugada ${pendingDeleteTarget.moveLabel} y las ${pendingDeleteTarget.descendantsCount} siguientes?`}
             </p>
             <p className="mt-1.5 text-[12px] text-[#8F98AB]">
-              Se borrarán también las subvariantes anidadas que cuelguen de ella (total: {pendingDeleteTarget.totalCount} jugadas). Las jugadas anteriores y las variantes hermanas no se tocarán.
+              {pendingDeleteTarget.descendantsCount === 0
+                ? 'Esta jugada no tiene continuaciones. Las jugadas anteriores y las variantes hermanas no se tocarán.'
+                : `Se borrarán también las subvariantes anidadas que cuelguen de ella (total: ${pendingDeleteTarget.totalCount} jugadas). Las jugadas anteriores y las variantes hermanas no se tocarán.`}
             </p>
             <div className="mt-5 flex items-center justify-end gap-2">
               <button
@@ -1886,6 +2188,89 @@ export default function App() {
           </div>
         </div>
       )}
+      {pgnPreviewOpen && activeLine && (() => {
+        const src = db.sources.find((s) => s.id === activeLine.sourceId);
+        const pgnText = exportLineToPgn(activeLine, src?.title);
+        const fileName = `${(activeLine.provenance.chapter || activeLine.title || 'variante')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/gi, '-')
+          .replace(/^-|-$/g, '') || 'variante'}.pgn`;
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-[2px]"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="pgn-preview-dialog-title"
+            onClick={() => setPgnPreviewOpen(false)}
+          >
+            <div
+              className="flex max-h-[85vh] w-full max-w-2xl flex-col rounded-xl border border-white/[0.12] bg-[#161920] p-5 shadow-2xl shadow-black/60"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <h2
+                    id="pgn-preview-dialog-title"
+                    className="font-serif text-[18px] font-semibold text-[#F4EBD7]"
+                  >
+                    PGN actualizado
+                  </h2>
+                  <p className="mt-0.5 truncate text-[12px] text-[#8F98AB]">
+                    {activeLine.provenance.chapter || activeLine.title} · {activeLine.stats.totalMoves} jugadas · {activeLine.stats.totalVariations} variantes
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPgnPreviewOpen(false)}
+                  className="rounded-md border border-white/[0.1] bg-[#1E222C] px-2.5 py-1 text-[12px] text-[#C8D0DF] hover:bg-[#262B38] hover:text-[#ECEEF2]"
+                >
+                  Cerrar
+                </button>
+              </div>
+              <textarea
+                readOnly
+                value={pgnText}
+                aria-label="Contenido PGN"
+                className="study-scroll mt-3.5 min-h-[260px] flex-1 resize-none rounded-md border border-white/[0.09] bg-[#0F1115] p-3 font-mono text-[12px] leading-relaxed text-[#DCE1EC] focus:border-[#C9A462]/50 focus:outline-none"
+              />
+              <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const blob = new Blob([pgnText], { type: 'application/x-chess-pgn;charset=utf-8' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = fileName;
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    URL.revokeObjectURL(url);
+                  }}
+                  className="rounded-md border border-white/[0.12] bg-[#1E222C] px-3.5 py-1.5 text-[12.5px] font-medium text-[#ECEEF2] transition-colors hover:bg-[#282D3A]"
+                >
+                  Descargar .pgn
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(pgnText);
+                      setCopiedPgn(true);
+                      window.setTimeout(() => setCopiedPgn(false), 1800);
+                    } catch {
+                      // Clipboard unavailable
+                    }
+                  }}
+                  className="rounded-md border border-[#C9A462]/60 bg-[#C9A462] px-3.5 py-1.5 text-[12.5px] font-semibold text-[#111317] transition-colors hover:bg-[#D8B779]"
+                >
+                  {copiedPgn ? '¡PGN copiado!' : 'Copiar PGN'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

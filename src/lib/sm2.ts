@@ -13,12 +13,59 @@ import { compareGameWithRepertoire } from './myGames';
 
 export const DEFAULT_EASE_FACTOR = 2.5;
 export const MIN_EASE_FACTOR = 1.3;
+export const MAX_EASE_FACTOR = 5.0;
+export const MAX_SM2_INTERVAL_DAYS = 3650; // 10-year cap prevents exponential Date overflow
 export const DEFAULT_MAX_TRAINING_MOVES = 15; // 15 full moves = 30 plies
 export const DEFAULT_NEW_PER_DAY = 6;
 export const DEFAULT_REVIEWS_PER_DAY = 25;
 export const CONSOLIDATED_INTERVAL_DAYS = 14;
 export const CRITICAL_CONSECUTIVE_LAPSES = 4;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const MAX_SAFE_DATE_MS = 8_640_000_000_000_000 - MS_PER_DAY;
+
+function safeNowDate(value: unknown): Date {
+  if (value instanceof Date && Number.isFinite(value.getTime())) {
+    return value;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const d = new Date(Math.max(-MAX_SAFE_DATE_MS, Math.min(MAX_SAFE_DATE_MS, value)));
+    if (Number.isFinite(d.getTime())) return d;
+  }
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) {
+      const d = new Date(Math.max(-MAX_SAFE_DATE_MS, Math.min(MAX_SAFE_DATE_MS, parsed)));
+      if (Number.isFinite(d.getTime())) return d;
+    }
+  }
+  return new Date();
+}
+
+function sanitizeIntervalDays(value: unknown): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.min(MAX_SM2_INTERVAL_DAYS, Math.round(num));
+}
+
+function sanitizeEaseFactor(value: unknown): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num) || num <= 0) return DEFAULT_EASE_FACTOR;
+  return Math.min(MAX_EASE_FACTOR, Math.max(MIN_EASE_FACTOR, num));
+}
+
+function sanitizeNonNegativeInt(value: unknown): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.min(1_000_000, Math.floor(num));
+}
+
+function sanitizeIsoString(value: unknown, fallbackIso: string): string {
+  if (typeof value !== 'string' || !value.trim()) return fallbackIso;
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return fallbackIso;
+  const clamped = Math.max(-MAX_SAFE_DATE_MS, Math.min(MAX_SAFE_DATE_MS, parsed));
+  return new Date(clamped).toISOString();
+}
 
 /**
  * Legacy line-level SM-2 key (retained only for migrating/reading old records).
@@ -113,7 +160,7 @@ export function createInitialSm2Record(params: {
   minPly?: number;
   now?: Date;
 }): Sm2Record {
-  const nowIso = (params.now ?? new Date()).toISOString();
+  const nowIso = safeNowDate(params.now).toISOString();
   const normFen = params.normalizedFen ? normalizeFen(params.normalizedFen) : undefined;
   const canonicalKey = params.kind === 'position' && normFen ? normFen : params.key;
   const sideFromFen = normFen ? normFen.split(' ')[1] : undefined;
@@ -251,6 +298,18 @@ export function deduplicateSm2Records(
       rec.isCritical || consecutiveLapses >= CRITICAL_CONSECUTIVE_LAPSES
     );
 
+    const safeInterval = sanitizeIntervalDays(rec.interval);
+    const safeReps = sanitizeNonNegativeInt(rec.repetitions);
+    const safeEase = +sanitizeEaseFactor(rec.easeFactor).toFixed(2);
+    const safeFailCount = sanitizeNonNegativeInt(rec.failCount);
+    const fallbackIso = new Date().toISOString();
+    const safeUpdatedAt = sanitizeIsoString(rec.updatedAt, fallbackIso);
+    const safeNextReview = sanitizeIsoString(rec.nextReview, safeUpdatedAt);
+    const safeLastFailedAt =
+      typeof rec.lastFailedAt === 'string' && rec.lastFailedAt.trim()
+        ? sanitizeIsoString(rec.lastFailedAt, safeUpdatedAt)
+        : undefined;
+
     const normalized: Sm2Record = {
       ...rec,
       key: canonicalKey,
@@ -260,14 +319,31 @@ export function deduplicateSm2Records(
       lineId: rec.lineId || lineIds[0] || '',
       ...(lineIds.length > 0 ? { lineIds } : {}),
       ...(chapterLabels.length > 0 ? { chapterLabels } : {}),
+      interval: safeInterval,
+      repetitions: safeReps,
+      easeFactor: safeEase,
+      failCount: safeFailCount,
+      nextReview: safeNextReview,
+      updatedAt: safeUpdatedAt,
+      ...(safeLastFailedAt ? { lastFailedAt: safeLastFailedAt } : {}),
       consecutiveLapses,
       isCritical,
       suspended: Boolean(rec.suspended),
     };
 
+    const wasCorrupted =
+      rec.interval !== safeInterval ||
+      rec.repetitions !== safeReps ||
+      rec.easeFactor !== safeEase ||
+      rec.failCount !== safeFailCount ||
+      rec.nextReview !== safeNextReview ||
+      rec.updatedAt !== safeUpdatedAt;
+
     if (canonicalKey !== rawKey || canonicalKey !== rec.key) {
       obsoleteKeySet.add(rawKey);
       if (rec.key && rec.key !== canonicalKey) obsoleteKeySet.add(rec.key);
+      changedKeySet.add(canonicalKey);
+    } else if (wasCorrupted) {
       changedKeySet.add(canonicalKey);
     }
 
@@ -294,7 +370,13 @@ export function deduplicateSm2Records(
 }
 
 function addDaysIso(base: Date, days: number): string {
-  return new Date(base.getTime() + days * MS_PER_DAY).toISOString();
+  const validBase = safeNowDate(base);
+  const safeDays = sanitizeIntervalDays(days);
+  const targetMs = validBase.getTime() + safeDays * MS_PER_DAY;
+  const clampedMs = Number.isFinite(targetMs)
+    ? Math.max(-MAX_SAFE_DATE_MS, Math.min(MAX_SAFE_DATE_MS, targetMs))
+    : validBase.getTime();
+  return new Date(clampedMs).toISOString();
 }
 
 /**
@@ -311,11 +393,12 @@ export function applySm2Grade(
   grade: Sm2Grade,
   now: Date = new Date()
 ): Sm2Record {
-  const prevInterval = Math.max(0, base.interval || 0);
-  const prevReps = Math.max(0, base.repetitions || 0);
-  const prevEase = Math.max(MIN_EASE_FACTOR, base.easeFactor || DEFAULT_EASE_FACTOR);
-  const prevFails = Math.max(0, base.failCount || 0);
-  const prevConsecutive = Math.max(0, base.consecutiveLapses || 0);
+  const validNow = safeNowDate(now);
+  const prevInterval = sanitizeIntervalDays(base.interval);
+  const prevReps = sanitizeNonNegativeInt(base.repetitions);
+  const prevEase = sanitizeEaseFactor(base.easeFactor);
+  const prevFails = sanitizeNonNegativeInt(base.failCount);
+  const prevConsecutive = sanitizeNonNegativeInt(base.consecutiveLapses);
 
   let interval = prevInterval;
   let repetitions = prevReps;
@@ -325,7 +408,7 @@ export function applySm2Grade(
   let lastFailedAt = base.lastFailedAt;
   let isCritical = Boolean(base.isCritical);
   let lastResult: Sm2Record['lastResult'] = 'pass';
-  const nowIso = now.toISOString();
+  const nowIso = validNow.toISOString();
 
   if (grade === 'again') {
     failCount = prevFails + 1;
@@ -388,17 +471,20 @@ export function applySm2Grade(
     lastResult = 'pass';
   }
 
+  const safeNextInterval = sanitizeIntervalDays(interval);
+  const safeNextEase = +sanitizeEaseFactor(easeFactor).toFixed(2);
+
   return {
     ...base,
-    interval,
+    interval: safeNextInterval,
     repetitions,
-    easeFactor,
+    easeFactor: safeNextEase,
     failCount,
     consecutiveLapses,
     ...(lastFailedAt ? { lastFailedAt } : {}),
     isCritical,
     lastResult,
-    nextReview: addDaysIso(now, interval),
+    nextReview: addDaysIso(validNow, safeNextInterval),
     updatedAt: nowIso,
   };
 }
@@ -615,6 +701,107 @@ function resolveEffectiveWaveState(
  * - Daily anti-avalanche caps (`newRemaining`, `reviewsRemaining`)
  * - Smart backlog sorting for due reviews
  */
+function hashSeedString(value: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < value.length; i++) {
+    h ^= value.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function createMulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function shuffleWithRng<T>(items: T[], rng: () => number): T[] {
+  const arr = items.slice();
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function pickInterleavedByChapter<T extends { chapterKey: string }>(
+  items: T[],
+  limit: number,
+  rng: () => number,
+  preserveOrderWithinChapter: boolean
+): T[] {
+  if (limit <= 0 || items.length === 0) return [];
+  const buckets = new Map<string, T[]>();
+  for (const item of items) {
+    let list = buckets.get(item.chapterKey);
+    if (!list) {
+      list = [];
+      buckets.set(item.chapterKey, list);
+    }
+    list.push(item);
+  }
+
+  const chapterKeys = Array.from(buckets.keys());
+  if (!preserveOrderWithinChapter) {
+    for (const key of chapterKeys) {
+      buckets.set(key, shuffleWithRng(buckets.get(key)!, rng));
+    }
+  }
+
+  const result: T[] = [];
+  const cursors = new Map<string, number>();
+  for (const key of chapterKeys) cursors.set(key, 0);
+
+  let remainingChapters = chapterKeys;
+  while (result.length < limit && remainingChapters.length > 0) {
+    const roundOrder = shuffleWithRng(remainingChapters, rng);
+    const nextRemaining: string[] = [];
+    for (const key of roundOrder) {
+      if (result.length >= limit) break;
+      const bucket = buckets.get(key)!;
+      const idx = cursors.get(key)!;
+      if (idx < bucket.length) {
+        result.push(bucket[idx]);
+        cursors.set(key, idx + 1);
+        if (idx + 1 < bucket.length) {
+          nextRemaining.push(key);
+        }
+      }
+    }
+    remainingChapters = nextRemaining;
+  }
+
+  return result;
+}
+
+function spreadByChapter<T extends { chapterKey: string }>(
+  items: T[],
+  rng: () => number
+): T[] {
+  if (items.length <= 1) return items.slice();
+  const pool = shuffleWithRng(items, rng);
+  const result: T[] = [];
+  let prevChapterKey: string | null = null;
+
+  while (pool.length > 0) {
+    let pickIdx = 0;
+    if (prevChapterKey !== null) {
+      const diffIdx = pool.findIndex((item) => item.chapterKey !== prevChapterKey);
+      if (diffIdx !== -1) pickIdx = diffIdx;
+    }
+    const [picked] = pool.splice(pickIdx, 1);
+    result.push(picked);
+    prevChapterKey = picked.chapterKey;
+  }
+
+  return result;
+}
+
 export function buildSm2PositionCards(params: {
   poolEntries: Sm2LineEntryInput[];
   allEntries?: Sm2LineEntryInput[];
@@ -872,21 +1059,33 @@ export function buildSm2PositionCards(params: {
     }
   }
 
-  // Smart backlog ordering for reviews: recent failures -> relative urgency -> lower EF
+  // Smart backlog ordering within each chapter: recent failures -> relative urgency -> lower EF
   eligibleReviewCards.sort((a, b) => compareDueReviewBacklog(a.sm2, b.sm2, now));
 
-  // New cards: shallowest opening moves first, then chapter name
-  eligibleNewCards.sort((a, b) => {
-    if (a.minPly !== b.minPly) return a.minPly - b.minPly;
-    return a.chapterLabel.localeCompare(b.chapterLabel);
-  });
+  const dayKey = getLocalDateKey(now);
+  const reviewRng = createMulberry32(hashSeedString(`${dayKey}:sm2-reviews`));
+  const newRng = createMulberry32(hashSeedString(`${dayKey}:sm2-new`));
+  const orderRng = createMulberry32(hashSeedString(`${dayKey}:sm2-order`));
 
   const reviewsRemaining = Math.max(0, dailyReviewLimit - Math.max(0, reviewsDoneToday));
   const newRemaining = Math.max(0, dailyNewLimit - Math.max(0, newDoneToday));
 
-  const dueReviewCards = eligibleReviewCards.slice(0, reviewsRemaining);
-  const dueNewCards = eligibleNewCards.slice(0, newRemaining);
-  const dueCards = [...dueReviewCards, ...dueNewCards];
+  // Distribute reviews and new cards round-robin across chapters with daily-seeded Fisher-Yates
+  // before applying daily caps so no single chapter hogs the session.
+  const dueReviewCards = pickInterleavedByChapter(
+    eligibleReviewCards,
+    reviewsRemaining,
+    reviewRng,
+    true
+  );
+  const dueNewCards = pickInterleavedByChapter(
+    eligibleNewCards,
+    newRemaining,
+    newRng,
+    false
+  );
+  // Final daily-stable shuffle spreading out consecutive cards from the same chapter.
+  const dueCards = spreadByChapter([...dueReviewCards, ...dueNewCards], orderRng);
 
   // Build 3-segment progress metrics per chapter across all chapters
   const chapterProgress: ChapterSm2Progress[] = Array.from(chapterMetaMap.values())

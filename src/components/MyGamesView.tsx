@@ -6,6 +6,7 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
@@ -51,9 +52,69 @@ interface MyGamesViewProps {
 
 type ColorFilter = 'all' | 'w' | 'b';
 type ResultFilter = 'all' | '1-0' | '0-1' | '1/2-1/2';
+type TheoryFilter = 'all' | 'in_repertoire' | 'no_match';
+type GroupByMode = 'none' | 'event' | 'month' | 'eco';
+
+const PAGE_SIZE = 30;
+
+const SPANISH_MONTHS = [
+  'Enero',
+  'Febrero',
+  'Marzo',
+  'Abril',
+  'Mayo',
+  'Junio',
+  'Julio',
+  'Agosto',
+  'Septiembre',
+  'Octubre',
+  'Noviembre',
+  'Diciembre',
+];
 
 function formatMoveLabel(move: MyGameMove): string {
   return `${move.moveNumber}${move.turn === 'b' ? '...' : '.'} ${move.san}`;
+}
+
+function formatCompactResult(result: string): string {
+  return result === '1/2-1/2' ? '½' : result || '*';
+}
+
+function formatShortDate(raw: string): string {
+  const m = raw?.match(/^(\d{4})[.\-/](\d{2})[.\-/](\d{2})$/);
+  if (!m) return raw && raw !== '????.??.??' ? raw : '';
+  return `${m[3]}/${m[2]}/${m[1].slice(2)}`;
+}
+
+function getGameMonthGroup(raw: string): { key: string; label: string } {
+  const m = raw?.match(/^(\d{4})[.\-/](\d{2})/);
+  if (!m) return { key: '0000-00', label: 'Sin fecha' };
+  const year = m[1];
+  const monthIdx = Number.parseInt(m[2], 10) - 1;
+  const monthName = SPANISH_MONTHS[monthIdx];
+  if (!monthName) return { key: '0000-00', label: 'Sin fecha' };
+  return { key: `${year}-${m[2]}`, label: `${monthName} ${year}` };
+}
+
+function getGameGroupInfo(
+  g: MyGameRecord,
+  mode: Exclude<GroupByMode, 'none'>
+): { key: string; label: string } {
+  if (mode === 'event') {
+    const ev = g.event?.trim() || 'Sin evento';
+    return { key: `ev:${ev.toLowerCase()}`, label: ev };
+  }
+  if (mode === 'month') {
+    const info = getGameMonthGroup(g.date);
+    return { key: `mo:${info.key}`, label: info.label };
+  }
+  const eco = g.eco?.trim().toUpperCase();
+  if (!eco) return { key: 'eco:none', label: 'Sin ECO' };
+  const openingShort = g.opening?.trim();
+  return {
+    key: `eco:${eco}`,
+    label: openingShort ? `${eco} · ${openingShort}` : eco,
+  };
 }
 
 export function MyGamesView({
@@ -85,13 +146,30 @@ export function MyGamesView({
   const [isImporting, setIsImporting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Filter / search state
+  // Filter / search / grouping / pagination state
   const [searchQuery, setSearchQuery] = useState('');
   const [colorFilter, setColorFilter] = useState<ColorFilter>('all');
   const [resultFilter, setResultFilter] = useState<ResultFilter>('all');
+  const [theoryFilter, setTheoryFilter] = useState<TheoryFilter>('all');
+  const [groupBy, setGroupBy] = useState<GroupByMode>('none');
+  const [visibleCount, setVisibleCount] = useState<number>(PAGE_SIZE);
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const activeMoveRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [searchQuery, colorFilter, resultFilter, theoryFilter, groupBy]);
+
+  const toggleGroupCollapsed = useCallback((groupKey: string) => {
+    setCollapsedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupKey)) next.delete(groupKey);
+      else next.add(groupKey);
+      return next;
+    });
+  }, []);
 
   // Keep selectedGameId valid when games change
   useEffect(() => {
@@ -140,13 +218,63 @@ export function MyGamesView({
       if (resultFilter !== 'all' && g.result !== resultFilter) {
         return false;
       }
+      if (theoryFilter !== 'all') {
+        const comp = comparisonsById.get(g.id);
+        const inRepertoire = Boolean(
+          comp && (comp.lastMatchedPly >= 0 || (comp.allInBook && g.moves.length > 0))
+        );
+        if (theoryFilter === 'in_repertoire' && !inRepertoire) return false;
+        if (theoryFilter === 'no_match' && inRepertoire) return false;
+      }
       if (q) {
         const hay = `${g.white} ${g.black} ${g.event} ${g.eco ?? ''} ${g.opening ?? ''} ${g.date}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [games, searchQuery, colorFilter, resultFilter, effectiveColor]);
+  }, [games, searchQuery, colorFilter, resultFilter, theoryFilter, comparisonsById, effectiveColor]);
+
+  const visibleGames = useMemo(
+    () => filteredGames.slice(0, visibleCount),
+    [filteredGames, visibleCount]
+  );
+
+  const groupedVisibleData = useMemo(() => {
+    if (groupBy === 'none') return null;
+
+    // Count total filtered games per group so header counts stay accurate across pagination
+    const totals = new Map<string, number>();
+    for (const g of filteredGames) {
+      const info = getGameGroupInfo(g, groupBy);
+      totals.set(info.key, (totals.get(info.key) ?? 0) + 1);
+    }
+
+    const groups: Array<{
+      key: string;
+      label: string;
+      totalCount: number;
+      games: MyGameRecord[];
+    }> = [];
+    const byKey = new Map<string, (typeof groups)[number]>();
+
+    for (const g of visibleGames) {
+      const info = getGameGroupInfo(g, groupBy);
+      let grp = byKey.get(info.key);
+      if (!grp) {
+        grp = {
+          key: info.key,
+          label: info.label,
+          totalCount: totals.get(info.key) ?? 1,
+          games: [],
+        };
+        byKey.set(info.key, grp);
+        groups.push(grp);
+      }
+      grp.games.push(g);
+    }
+
+    return groups;
+  }, [filteredGames, visibleGames, groupBy]);
 
   const activeGame = useMemo(
     () => (selectedGameId ? games.find((g) => g.id === selectedGameId) ?? null : null),
@@ -298,10 +426,77 @@ export function MyGamesView({
         return;
       }
 
-      const { added, skipped } = await onImportGames(parsed.games);
-      const parts: string[] = [`${added} ${added === 1 ? 'partida importada' : 'partidas importadas'}`];
+      const targetUser = username.trim().toLowerCase();
+      let skippedNotWhite = 0;
+      let skippedNotC4 = 0;
+
+      const eligibleGames = parsed.games.filter((g) => {
+        if (targetUser) {
+          const w = g.white.trim().toLowerCase();
+          const b = g.black.trim().toLowerCase();
+          const isUserWhite = w === targetUser || (w.includes(targetUser) && !b.includes(targetUser));
+          if (!isUserWhite) {
+            skippedNotWhite++;
+            return false;
+          }
+        }
+
+        const firstMove = g.moves[0];
+        const isFirstMoveC4 =
+          g.startingFen === STANDARD_STARTING_FEN &&
+          Boolean(firstMove) &&
+          firstMove.moveNumber === 1 &&
+          firstMove.turn === 'w' &&
+          firstMove.san === 'c4';
+        if (!isFirstMoveC4) {
+          skippedNotC4++;
+          return false;
+        }
+
+        return true;
+      });
+
+      const userHint = !targetUser
+        ? ' Configura tu usuario arriba si quieres filtrar también por partidas con Blancas.'
+        : '';
+
+      if (eligibleGames.length === 0) {
+        const omitParts: string[] = [];
+        if (skippedNotWhite > 0) {
+          omitParts.push(
+            `${skippedNotWhite} sin jugar con Blancas`
+          );
+        }
+        if (skippedNotC4 > 0) {
+          omitParts.push(
+            `${skippedNotC4} por no ser 1.c4`
+          );
+        }
+        if (parsed.errors.length > 0) {
+          omitParts.push(`${parsed.errors.length} con error`);
+        }
+        setImportNotice({
+          ok: false,
+          message: `0 partidas guardadas (${omitParts.join(', ')}).${userHint}`,
+          errors: parsed.errors.length > 0 ? parsed.errors : undefined,
+        });
+        return;
+      }
+
+      const { added, skipped } = await onImportGames(eligibleGames);
+      const parts: string[] = [
+        `${added} ${added === 1 ? 'partida guardada' : 'partidas guardadas'}`,
+      ];
       if (skipped > 0) {
-        parts.push(`${skipped} duplicada${skipped === 1 ? '' : 's'} omitida${skipped === 1 ? '' : 's'}`);
+        parts.push(
+          `${skipped} duplicada${skipped === 1 ? '' : 's'} omitida${skipped === 1 ? '' : 's'}`
+        );
+      }
+      if (skippedNotWhite > 0) {
+        parts.push(`${skippedNotWhite} sin jugar con Blancas`);
+      }
+      if (skippedNotC4 > 0) {
+        parts.push(`${skippedNotC4} por no ser 1.c4`);
       }
       if (parsed.errors.length > 0) {
         parts.push(`${parsed.errors.length} con error`);
@@ -309,12 +504,12 @@ export function MyGamesView({
 
       setImportNotice({
         ok: true,
-        message: `${parts.join(', ')}.`,
+        message: `${parts.join(', ')}.${userHint}`,
         errors: parsed.errors.length > 0 ? parsed.errors : undefined,
       });
 
-      if (added > 0 && parsed.games[0]) {
-        const newest = parsed.games[0];
+      if (added > 0 && eligibleGames[0]) {
+        const newest = eligibleGames[0];
         setSelectedGameId(newest.id);
         const comp = compareGameWithRepertoire(newest, repertoireIndex);
         if (comp.firstDeviation) {
@@ -508,12 +703,12 @@ export function MyGamesView({
               />
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="grid grid-cols-2 gap-1.5">
               <select
                 value={colorFilter}
                 onChange={(e) => setColorFilter(e.target.value as ColorFilter)}
                 aria-label="Filtrar por color"
-                className="flex-1 rounded-md border border-white/[0.08] bg-[#0F1115] px-2 py-1.5 text-[11.5px] text-[#C8D0DF] focus:border-[#C9A462]/60 focus:outline-none"
+                className="min-w-0 rounded-md border border-white/[0.08] bg-[#0F1115] px-2 py-1.5 text-[11.5px] text-[#C8D0DF] focus:border-[#C9A462]/60 focus:outline-none"
               >
                 <option value="all">Color: Todas</option>
                 <option value="w">Mis Blancas</option>
@@ -523,19 +718,43 @@ export function MyGamesView({
                 value={resultFilter}
                 onChange={(e) => setResultFilter(e.target.value as ResultFilter)}
                 aria-label="Filtrar por resultado"
-                className="flex-1 rounded-md border border-white/[0.08] bg-[#0F1115] px-2 py-1.5 text-[11.5px] text-[#C8D0DF] focus:border-[#C9A462]/60 focus:outline-none"
+                className="min-w-0 rounded-md border border-white/[0.08] bg-[#0F1115] px-2 py-1.5 text-[11.5px] text-[#C8D0DF] focus:border-[#C9A462]/60 focus:outline-none"
               >
                 <option value="all">Resultado: Todos</option>
                 <option value="1-0">1-0 (Blancas)</option>
                 <option value="0-1">0-1 (Negras)</option>
                 <option value="1/2-1/2">½-½ (Tablas)</option>
               </select>
+              <select
+                value={theoryFilter}
+                onChange={(e) => setTheoryFilter(e.target.value as TheoryFilter)}
+                aria-label="Filtrar por teoría"
+                className="min-w-0 rounded-md border border-white/[0.08] bg-[#0F1115] px-2 py-1.5 text-[11.5px] text-[#C8D0DF] focus:border-[#C9A462]/60 focus:outline-none"
+              >
+                <option value="all">Teoría: Todas</option>
+                <option value="in_repertoire">En repertorio</option>
+                <option value="no_match">Sin coincidencia</option>
+              </select>
+              <select
+                value={groupBy}
+                onChange={(e) => {
+                  setGroupBy(e.target.value as GroupByMode);
+                  setCollapsedGroups(new Set());
+                }}
+                aria-label="Agrupar partidas"
+                className="min-w-0 rounded-md border border-white/[0.08] bg-[#0F1115] px-2 py-1.5 text-[11.5px] text-[#C8D0DF] focus:border-[#C9A462]/60 focus:outline-none"
+              >
+                <option value="none">Sin agrupar</option>
+                <option value="event">Evento / Torneo</option>
+                <option value="month">Mes</option>
+                <option value="eco">Apertura (ECO)</option>
+              </select>
             </div>
           </div>
         </div>
 
         {/* Games List */}
-        <div className="study-scroll flex-1 overflow-y-auto p-2.5">
+        <div className="study-scroll flex-1 overflow-y-auto p-2">
           {filteredGames.length === 0 ? (
             <p className="px-3 py-8 text-center text-[12.5px] text-[#7E8799]">
               {games.length === 0
@@ -543,151 +762,137 @@ export function MyGamesView({
                 : 'Ninguna partida coincide con los filtros actuales.'}
             </p>
           ) : (
-            <div className="flex flex-col gap-1.5">
-              {filteredGames.map((g) => {
-                const isSelected = g.id === selectedGameId;
-                const comp = comparisonsById.get(g.id);
-                const c = effectiveColor(g);
-                const matchedMoveLabel =
-                  comp && comp.lastMatchedPly >= 0
-                    ? `Libro: j. ${g.moves[comp.lastMatchedPly].moveNumber}`
+            <div className="flex flex-col gap-1">
+              {(() => {
+                const renderCompactRow = (g: MyGameRecord) => {
+                  const isSelected = g.id === selectedGameId;
+                  const comp = comparisonsById.get(g.id);
+                  const c = effectiveColor(g);
+                  const shortDate = formatShortDate(g.date);
+                  const hasMatch = Boolean(comp && comp.lastMatchedPly >= 0);
+                  const matchedMoveLabel = hasMatch
+                    ? `Libro j.${g.moves[comp!.lastMatchedPly].moveNumber}`
                     : comp?.allInBook && g.moves.length > 0
-                      ? 'Todo en libro'
+                      ? 'En libro'
                       : 'Sin coincidencia';
 
-                return (
-                  <div
-                    key={g.id}
-                    className={`group relative flex flex-col gap-1 rounded-md border p-2.5 transition-colors ${
-                      isSelected
-                        ? 'border-[#C9A462]/65 bg-[#C9A462]/12'
-                        : 'border-white/[0.07] bg-[#1A1E26] hover:border-white/[0.18]'
-                    }`}
-                  >
+                  return (
                     <button
+                      key={g.id}
                       type="button"
-                      onClick={() => handleSelectGame(g)}
-                      className="flex w-full flex-col gap-1 text-left"
+                      onClick={() => {
+                        handleSelectGame(g);
+                        setConfirmDeleteId(null);
+                      }}
+                      className={`flex w-full flex-col gap-0.5 rounded-md border px-2.5 py-1.5 text-left transition-colors ${
+                        isSelected
+                          ? 'border-[#C9A462]/65 bg-[#C9A462]/14'
+                          : 'border-white/[0.06] bg-[#1A1E26] hover:border-white/[0.16] hover:bg-[#1E232D]'
+                      }`}
                     >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0 flex-1 text-[12.5px] leading-snug">
-                          <div className="flex items-center gap-1.5 truncate">
-                            <span
-                              className="h-2.5 w-2.5 shrink-0 rounded-full border border-white/30 bg-[#F1EFEA]"
-                              aria-hidden="true"
-                            />
-                            <span
-                              className={`truncate ${
-                                c === 'w' ? 'font-semibold text-[#F4EBD7]' : 'text-[#D8DEE9]'
-                              }`}
-                            >
-                              {g.white}
-                            </span>
-                          </div>
-                          <div className="mt-0.5 flex items-center gap-1.5 truncate">
-                            <span
-                              className="h-2.5 w-2.5 shrink-0 rounded-full border border-white/25 bg-[#22262E]"
-                              aria-hidden="true"
-                            />
-                            <span
-                              className={`truncate ${
-                                c === 'b' ? 'font-semibold text-[#F4EBD7]' : 'text-[#D8DEE9]'
-                              }`}
-                            >
-                              {g.black}
-                            </span>
-                          </div>
+                      {/* Line 1: Players + compact result badge */}
+                      <div className="flex min-w-0 items-center justify-between gap-2">
+                        <div className="min-w-0 flex-1 truncate text-[12px] leading-tight">
+                          <span
+                            className={
+                              c === 'w' ? 'font-semibold text-[#F4EBD7]' : 'text-[#D8DEE9]'
+                            }
+                          >
+                            {g.white}
+                          </span>
+                          <span className="mx-1 text-[#5E6778]">vs</span>
+                          <span
+                            className={
+                              c === 'b' ? 'font-semibold text-[#F4EBD7]' : 'text-[#D8DEE9]'
+                            }
+                          >
+                            {g.black}
+                          </span>
                         </div>
-                        <span className="shrink-0 rounded border border-white/[0.1] bg-[#111419] px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums text-[#ECEEF2]">
-                          {g.result}
+                        <span className="shrink-0 rounded border border-white/[0.1] bg-[#111419] px-1.5 py-0.5 font-mono text-[10.5px] font-semibold leading-none tabular-nums text-[#ECEEF2]">
+                          {formatCompactResult(g.result)}
                         </span>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] text-[#8F98AB]">
-                        {g.eco && <span className="font-mono text-[#C9A462]">{g.eco}</span>}
-                        {g.date && <span className="font-mono">{g.date}</span>}
+                      {/* Line 2: ECO · date · short theory summary */}
+                      <div className="flex min-w-0 items-center gap-1.5 truncate text-[10.5px] leading-tight text-[#8F98AB]">
+                        {g.eco && (
+                          <>
+                            <span className="shrink-0 font-mono text-[#C9A462]">{g.eco}</span>
+                            <span className="text-[#4F5666]" aria-hidden="true">·</span>
+                          </>
+                        )}
+                        {shortDate && (
+                          <>
+                            <span className="shrink-0 font-mono tabular-nums">{shortDate}</span>
+                            <span className="text-[#4F5666]" aria-hidden="true">·</span>
+                          </>
+                        )}
                         <span
-                          className={
-                            comp && comp.lastMatchedPly >= 0
+                          className={`truncate ${
+                            hasMatch || (comp?.allInBook && g.moves.length > 0)
                               ? 'text-[#8ED0AC]'
-                              : 'text-[#8F98AB]'
-                          }
+                              : 'text-[#7E8799]'
+                          }`}
                         >
                           {matchedMoveLabel}
                         </span>
                       </div>
-                      {g.opening && (
-                        <p className="truncate text-[11px] text-[#9BA3B4]">{g.opening}</p>
-                      )}
                     </button>
+                  );
+                };
 
-                    {/* Quick color assignment + Delete */}
-                    <div className="mt-1 flex items-center justify-between gap-2 border-t border-white/[0.06] pt-1.5 text-[10.5px]">
-                      <div className="flex items-center gap-1">
-                        <span className="text-[#6E7788]">Yo:</span>
+                if (groupedVisibleData) {
+                  return groupedVisibleData.map((grp) => {
+                    const isCollapsed = collapsedGroups.has(grp.key);
+                    return (
+                      <div
+                        key={grp.key}
+                        className="overflow-hidden rounded-md border border-white/[0.07] bg-[#12151B]"
+                      >
                         <button
                           type="button"
-                          onClick={() =>
-                            void onUpdateGameColor(g.id, g.userColor === 'w' ? null : 'w')
-                          }
-                          className={`rounded px-1.5 py-0.5 font-medium transition-colors ${
-                            c === 'w'
-                              ? 'bg-[#C9A462]/25 text-[#F4EBD7]'
-                              : 'text-[#8F98AB] hover:bg-white/[0.06]'
-                          }`}
+                          onClick={() => toggleGroupCollapsed(grp.key)}
+                          aria-expanded={!isCollapsed}
+                          className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left transition-colors hover:bg-white/[0.04]"
                         >
-                          Blancas
+                          <span className="min-w-0 flex-1 truncate text-[11.5px] font-semibold text-[#D8DEE9]">
+                            {grp.label}
+                          </span>
+                          <span className="flex shrink-0 items-center gap-1.5">
+                            <span className="font-mono text-[10.5px] tabular-nums text-[#C9A462]">
+                              {grp.totalCount}
+                            </span>
+                            <ChevronDown
+                              className={`h-3.5 w-3.5 text-[#7E8799] transition-transform ${
+                                isCollapsed ? '-rotate-90' : ''
+                              }`}
+                              aria-hidden="true"
+                            />
+                          </span>
                         </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void onUpdateGameColor(g.id, g.userColor === 'b' ? null : 'b')
-                          }
-                          className={`rounded px-1.5 py-0.5 font-medium transition-colors ${
-                            c === 'b'
-                              ? 'bg-[#C9A462]/25 text-[#F4EBD7]'
-                              : 'text-[#8F98AB] hover:bg-white/[0.06]'
-                          }`}
-                        >
-                          Negras
-                        </button>
+                        {!isCollapsed && (
+                          <div className="flex flex-col gap-1 border-t border-white/[0.06] p-1.5">
+                            {grp.games.map(renderCompactRow)}
+                          </div>
+                        )}
                       </div>
+                    );
+                  });
+                }
 
-                      {confirmDeleteId === g.id ? (
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              void onDeleteGame(g.id);
-                              setConfirmDeleteId(null);
-                            }}
-                            className="rounded bg-[#E06C75]/20 px-1.5 py-0.5 font-medium text-[#F29AA1] hover:bg-[#E06C75]/30"
-                          >
-                            Borrar
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(null)}
-                            className="rounded px-1 py-0.5 text-[#8F98AB] hover:text-[#ECEEF2]"
-                          >
-                            No
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(g.id)}
-                          aria-label="Eliminar partida"
-                          title="Eliminar partida"
-                          className="rounded p-1 text-[#6E7788] transition-colors hover:bg-[#E06C75]/15 hover:text-[#F29AA1]"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
+                return visibleGames.map(renderCompactRow);
+              })()}
+
+              {filteredGames.length > visibleCount && (
+                <button
+                  type="button"
+                  onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
+                  className="mt-1.5 w-full rounded-md border border-white/[0.1] bg-[#1A1E26] px-3 py-2 text-center text-[12px] font-medium text-[#D8DEE9] transition-colors hover:border-[#C9A462]/50 hover:text-[#F4EBD7]"
+                >
+                  Cargar más ({filteredGames.length - visibleCount} restantes)
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -696,22 +901,97 @@ export function MyGamesView({
       {/* Center Column: Board Viewer */}
       <section className="flex min-h-0 flex-col items-center justify-center px-4 py-5 lg:overflow-y-auto lg:px-8">
         <div className="flex w-full max-w-[660px] flex-col gap-3">
-          {/* Header status */}
+          {/* Header status + active game color & delete controls */}
           <div className="flex min-h-[28px] flex-wrap items-center justify-between gap-2 text-[12.5px]">
             {activeGame ? (
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-semibold text-[#ECEEF2]">
-                  {activeGame.white} vs {activeGame.black}
-                </span>
-                <span className="text-[#4F5666]">·</span>
-                <span className="font-mono text-[#C9A462]">{activeGame.result}</span>
-                {activeGame.event && (
-                  <>
-                    <span className="text-[#4F5666]">·</span>
-                    <span className="text-[12px] text-[#8F98AB]">{activeGame.event}</span>
-                  </>
-                )}
-              </div>
+              <>
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <span className="font-semibold text-[#ECEEF2]">
+                    {activeGame.white} vs {activeGame.black}
+                  </span>
+                  <span className="text-[#4F5666]">·</span>
+                  <span className="font-mono text-[#C9A462]">{activeGame.result}</span>
+                  {activeGame.event && (
+                    <>
+                      <span className="text-[#4F5666]">·</span>
+                      <span className="truncate text-[12px] text-[#8F98AB]">
+                        {activeGame.event}
+                      </span>
+                    </>
+                  )}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-2 text-[11px]">
+                  <div className="inline-flex items-center gap-0.5 rounded-md border border-white/[0.08] bg-[#15181E] p-0.5">
+                    <span className="px-1.5 text-[#6E7788]">Yo:</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void onUpdateGameColor(
+                          activeGame.id,
+                          activeGame.userColor === 'w' ? null : 'w'
+                        )
+                      }
+                      className={`rounded px-1.5 py-0.5 font-medium transition-colors ${
+                        activeUserColor === 'w'
+                          ? 'bg-[#C9A462]/25 text-[#F4EBD7]'
+                          : 'text-[#8F98AB] hover:text-[#ECEEF2]'
+                      }`}
+                    >
+                      Blancas
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void onUpdateGameColor(
+                          activeGame.id,
+                          activeGame.userColor === 'b' ? null : 'b'
+                        )
+                      }
+                      className={`rounded px-1.5 py-0.5 font-medium transition-colors ${
+                        activeUserColor === 'b'
+                          ? 'bg-[#C9A462]/25 text-[#F4EBD7]'
+                          : 'text-[#8F98AB] hover:text-[#ECEEF2]'
+                      }`}
+                    >
+                      Negras
+                    </button>
+                  </div>
+
+                  {confirmDeleteId === activeGame.id ? (
+                    <div className="inline-flex items-center gap-1 rounded-md border border-[#E06C75]/35 bg-[#E06C75]/10 px-1.5 py-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void onDeleteGame(activeGame.id);
+                          setConfirmDeleteId(null);
+                        }}
+                        className="font-medium text-[#F29AA1] hover:text-[#F8B8BD]"
+                      >
+                        Borrar
+                      </button>
+                      <span className="text-[#6E7788]">/</span>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="text-[#9BA3B4] hover:text-[#ECEEF2]"
+                      >
+                        No
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(activeGame.id)}
+                      aria-label="Eliminar partida"
+                      title="Eliminar partida"
+                      className="rounded-md border border-white/[0.08] bg-[#15181E] p-1.5 text-[#7E8799] transition-colors hover:border-[#E06C75]/40 hover:bg-[#E06C75]/12 hover:text-[#F29AA1]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              </>
             ) : (
               <span className="text-[#8F98AB]">
                 Importa o selecciona una partida para compararla con tu repertorio.

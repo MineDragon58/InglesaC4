@@ -328,7 +328,7 @@ export function PracticeAiView({
   );
   const [customFenInput, setCustomFenInput] = useState<string>('');
   const [userColor, setUserColor] = useState<'w' | 'b'>('w');
-  const [difficultyId, setDifficultyId] = useState<DifficultyId>('club');
+  const difficultyId: DifficultyId = 'max';
 
   const customFenValidation = useMemo(
     () => validateCustomFen(customFenInput),
@@ -1232,10 +1232,20 @@ export function PracticeAiView({
   const canStartSelectedSource =
     startSource !== 'custom' || customFenValidation.ok;
 
+  const isImmersivePlay =
+    gameActive && !gameOver && !isAnalyzing && !analysis;
+
   return (
-    <main className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto bg-[#0F1115] lg:grid-cols-[290px_minmax(0,1fr)_340px] lg:overflow-hidden xl:grid-cols-[310px_minmax(0,1fr)_370px]">
+    <main
+      className={`grid min-h-0 flex-1 grid-cols-1 overflow-y-auto bg-[#0F1115] lg:overflow-hidden ${
+        isImmersivePlay
+          ? 'lg:grid-cols-1'
+          : 'lg:grid-cols-[268px_minmax(0,1fr)_272px] xl:grid-cols-[284px_minmax(0,1fr)_292px]'
+      }`}
+    >
       {/* Left Sidebar: Setup & Controls */}
-      <aside className="flex flex-col gap-5 border-b border-white/[0.08] bg-[#15181E] p-5 lg:min-h-0 lg:overflow-y-auto lg:border-r lg:border-b-0">
+      {!isImmersivePlay && (
+      <aside className="flex min-w-0 flex-col gap-5 border-b border-white/[0.08] bg-[#15181E] p-5 lg:min-h-0 lg:overflow-y-auto lg:border-r lg:border-b-0">
         <div>
           <div className="flex items-center gap-2 text-[#C9A462]">
             <Bot className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -1244,11 +1254,8 @@ export function PracticeAiView({
             </span>
           </div>
           <h1 className="mt-1 font-serif text-[22px] font-semibold tracking-tight text-[#ECEEF2]">
-            Practicar contra IA
+            Practicar
           </h1>
-          <p className="mt-1 text-[12.5px] leading-relaxed text-[#8F98AB]">
-            Juega contra Stockfish 19 directamente en tu navegador, sin consumir cuota de API.
-          </p>
         </div>
 
         {/* Starting Position */}
@@ -1440,34 +1447,6 @@ export function PracticeAiView({
               </button>
             ))}
           </div>
-
-          <p className="text-[11px] leading-snug text-[#7E8799]">
-            La IA responde únicamente con jugadas de tu repertorio mientras la posición siga en teoría.
-          </p>
-        </section>
-
-        {/* Difficulty Selector */}
-        <section className="flex flex-col gap-2">
-          <span className="text-[11.5px] font-semibold uppercase tracking-[0.08em] text-[#9BA3B4]">
-            Dificultad (fuera de teoría)
-          </span>
-          <div className="grid grid-cols-2 gap-1.5">
-            {DIFFICULTY_PRESETS.map((preset) => (
-              <button
-                key={preset.id}
-                type="button"
-                onClick={() => setDifficultyId(preset.id)}
-                className={`rounded-md border px-2.5 py-2 text-left transition-colors ${
-                  difficultyId === preset.id
-                    ? 'border-[#C9A462]/60 bg-[#C9A462]/14 text-[#F4EBD7]'
-                    : 'border-white/[0.08] bg-[#1A1E26] text-[#B8C0CF] hover:border-white/[0.18]'
-                }`}
-              >
-                <span className="block text-[12.5px] font-medium">{preset.label}</span>
-                <span className="block text-[10.5px] text-[#7E8799]">{preset.description}</span>
-              </button>
-            ))}
-          </div>
         </section>
 
         {/* Start / Restart Action */}
@@ -1516,31 +1495,24 @@ export function PracticeAiView({
                 Rendirse
               </button>
             </div>
-            <button
-              type="button"
-              disabled={moves.length === 0 || isAnalyzing || isEngineThinking}
-              onClick={() => void runAnalysis(moves, userColor)}
-              className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-white/[0.12] bg-[#1B1F27] px-3 py-2 text-[12px] font-medium text-[#E2E6EE] transition-colors hover:border-[#C9A462]/50 hover:bg-[#232833] disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              {isAnalyzing ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                  Analizando…
-                </>
-              ) : (
-                <>
-                  <Sparkles className="h-3.5 w-3.5 text-[#C9A462]" aria-hidden="true" />
-                  Analizar partida
-                </>
-              )}
-            </button>
           </div>
         )}
       </aside>
+      )}
 
       {/* Center Column: Interactive Chessboard */}
-      <section className="flex min-h-0 flex-col items-center justify-center px-4 py-5 lg:overflow-y-auto lg:px-8">
-        <div className="flex w-full max-w-[660px] flex-col gap-3">
+      <section
+        className={`flex min-h-0 min-w-0 flex-col items-center justify-center px-4 lg:overflow-y-auto ${
+          isImmersivePlay ? 'py-3 lg:px-6' : 'py-4 lg:px-6'
+        }`}
+      >
+        <div
+          className={`flex w-full flex-col gap-2.5 ${
+            isImmersivePlay
+              ? 'max-w-[min(780px,calc(100vh-165px))]'
+              : 'max-w-[min(720px,calc(100vh-195px))]'
+          }`}
+        >
           {/* Status bar above board */}
           <div className="flex min-h-[28px] flex-wrap items-center justify-between gap-2 text-[12.5px]">
             <div className="flex flex-wrap items-center gap-2">
@@ -1736,7 +1708,13 @@ export function PracticeAiView({
           )}
 
           {/* Chessboard */}
-          <div className="relative mx-auto aspect-square w-full max-w-[min(620px,calc(100vh-230px))] overflow-hidden rounded-[6px] border border-white/[0.12] bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)]">
+          <div
+            className={`relative mx-auto aspect-square w-full overflow-hidden rounded-[6px] border border-white/[0.12] bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)] ${
+              isImmersivePlay
+                ? 'max-w-[min(780px,calc(100vh-165px))]'
+                : 'max-w-[min(720px,calc(100vh-195px))]'
+            }`}
+          >
             <Chessboard
               options={{
                 id: 'practice-ai-board',
@@ -1811,8 +1789,8 @@ export function PracticeAiView({
             )}
           </div>
 
-          {/* Transport Bar (steps through theoretical replay when active, otherwise game moves) */}
-          <div className="flex items-center justify-between gap-2">
+          {/* Transport & minimal in-game controls bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1">
               <button
                 type="button"
@@ -1911,27 +1889,52 @@ export function PracticeAiView({
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setOrientation((o) => (o === 'white' ? 'black' : 'white'))}
-              className="inline-flex h-9 items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#161920] px-2.5 text-[12px] font-medium text-[#9BA3B4] transition-colors hover:bg-[#20242E] hover:text-[#ECEEF2]"
-            >
-              <FlipVertical2 className="h-3.5 w-3.5" aria-hidden="true" />
-              Invertir
-            </button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setOrientation((o) => (o === 'white' ? 'black' : 'white'))}
+                className="inline-flex h-9 items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#161920] px-2.5 text-[12px] font-medium text-[#9BA3B4] transition-colors hover:bg-[#20242E] hover:text-[#ECEEF2]"
+              >
+                <FlipVertical2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Invertir
+              </button>
+
+              {isImmersivePlay && (
+                <>
+                  <button
+                    type="button"
+                    disabled={!canUndo}
+                    onClick={handleUndoMove}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#161920] px-2.5 text-[12px] font-medium text-[#C8D0DF] transition-colors hover:bg-[#20242E] hover:text-[#ECEEF2] disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    Deshacer
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResign}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-md border border-[#E06C75]/35 bg-[#E06C75]/10 px-2.5 text-[12px] font-medium text-[#F29AA1] transition-colors hover:bg-[#E06C75]/20"
+                  >
+                    <Flag className="h-3.5 w-3.5" aria-hidden="true" />
+                    Rendirse
+                  </button>
+                </>
+              )}
+            </div>
           </div>
         </div>
       </section>
 
       {/* Right Panel: Moves & Post-Game Analysis */}
-      <aside className="flex min-h-0 flex-col border-t border-white/[0.08] bg-[#15181E] lg:border-t-0 lg:border-l">
+      {!isImmersivePlay && (
+      <aside className="flex min-h-0 min-w-0 flex-col overflow-hidden border-t border-white/[0.08] bg-[#15181E] lg:border-t-0 lg:border-l">
         {/* Move List */}
-        <div className="flex max-h-[260px] flex-col border-b border-white/[0.08] lg:max-h-[42%]">
-          <div className="flex items-center justify-between px-4 py-2.5 border-b border-white/[0.06]">
+        <div className="flex max-h-[260px] min-w-0 flex-col border-b border-white/[0.08] lg:max-h-[42%]">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 border-b border-white/[0.06] px-3.5 py-2.5">
             <h2 className="text-[12px] font-semibold uppercase tracking-[0.08em] text-[#9BA3B4]">
               Jugadas
             </h2>
-            <span className="font-mono text-[11px] tabular-nums text-[#6E7788]">
+            <span className="whitespace-nowrap font-mono text-[10.5px] tabular-nums text-[#6E7788]">
               {moves.length} {moves.length === 1 ? 'media jugada' : 'medias jugadas'}
             </span>
           </div>
@@ -2015,8 +2018,8 @@ export function PracticeAiView({
 
         {/* Export Section */}
         {gameActive && (gameOver || moves.length > 0) && (
-          <div className="flex flex-col gap-2 border-b border-white/[0.08] px-4 py-3">
-            <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-col gap-2 border-b border-white/[0.08] px-3.5 py-3">
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-1.5">
               <h2 className="text-[11.5px] font-semibold uppercase tracking-[0.08em] text-[#9BA3B4]">
                 Exportar
               </h2>
@@ -2028,47 +2031,47 @@ export function PracticeAiView({
               <button
                 type="button"
                 onClick={handleCopyFinalFen}
-                className="inline-flex items-center justify-center gap-1.5 rounded-md border border-white/[0.1] bg-[#1A1E26] px-2.5 py-1.5 text-[11.5px] font-medium text-[#D8DEE9] transition-colors hover:border-[#C9A462]/50 hover:bg-[#222731]"
+                className="inline-flex min-w-0 items-center justify-center gap-1 rounded-md border border-white/[0.1] bg-[#1A1E26] px-2 py-1.5 text-[11px] font-medium text-[#D8DEE9] transition-colors hover:border-[#C9A462]/50 hover:bg-[#222731]"
               >
                 {copiedTarget === 'fen' ? (
                   <>
-                    <Check className="h-3.5 w-3.5 text-[#5FB88A]" aria-hidden="true" />
-                    <span className="text-[#8ED0AC]">Copiado</span>
+                    <Check className="h-3.5 w-3.5 shrink-0 text-[#5FB88A]" aria-hidden="true" />
+                    <span className="truncate text-[#8ED0AC]">Copiado</span>
                   </>
                 ) : (
                   <>
-                    <Copy className="h-3.5 w-3.5 text-[#9BA3B4]" aria-hidden="true" />
-                    <span>Copiar FEN final</span>
+                    <Copy className="h-3.5 w-3.5 shrink-0 text-[#9BA3B4]" aria-hidden="true" />
+                    <span className="truncate">Copiar FEN</span>
                   </>
                 )}
               </button>
               <button
                 type="button"
                 onClick={handleCopyFullPgn}
-                className="inline-flex items-center justify-center gap-1.5 rounded-md border border-white/[0.1] bg-[#1A1E26] px-2.5 py-1.5 text-[11.5px] font-medium text-[#D8DEE9] transition-colors hover:border-[#C9A462]/50 hover:bg-[#222731]"
+                className="inline-flex min-w-0 items-center justify-center gap-1 rounded-md border border-white/[0.1] bg-[#1A1E26] px-2 py-1.5 text-[11px] font-medium text-[#D8DEE9] transition-colors hover:border-[#C9A462]/50 hover:bg-[#222731]"
               >
                 {copiedTarget === 'pgn' ? (
                   <>
-                    <Check className="h-3.5 w-3.5 text-[#5FB88A]" aria-hidden="true" />
-                    <span className="text-[#8ED0AC]">Copiado</span>
+                    <Check className="h-3.5 w-3.5 shrink-0 text-[#5FB88A]" aria-hidden="true" />
+                    <span className="truncate text-[#8ED0AC]">Copiado</span>
                   </>
                 ) : (
                   <>
-                    <Copy className="h-3.5 w-3.5 text-[#9BA3B4]" aria-hidden="true" />
-                    <span>Copiar PGN completo</span>
+                    <Copy className="h-3.5 w-3.5 shrink-0 text-[#9BA3B4]" aria-hidden="true" />
+                    <span className="truncate">Copiar PGN</span>
                   </>
                 )}
               </button>
             </div>
             {copyError && (
-              <p className="text-[11px] text-[#F29AA1]">{copyError}</p>
+              <p className="break-words text-[11px] text-[#F29AA1]">{copyError}</p>
             )}
           </div>
         )}
 
         {/* Post-Game Analysis */}
-        <div className="study-scroll flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4">
-          <div className="flex items-center justify-between gap-2">
+        <div className="study-scroll flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-y-auto overflow-x-hidden break-words p-3.5">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
             <h2 className="text-[12px] font-semibold uppercase tracking-[0.08em] text-[#9BA3B4]">
               Análisis de errores
             </h2>
@@ -2326,7 +2329,7 @@ export function PracticeAiView({
 
           {!isAnalyzing && !analysis && !analysisError && !showTheoryCard && (
             <p className="text-[12.5px] leading-relaxed text-[#7E8799]">
-              Al terminar la partida (o al pulsar <strong className="font-medium text-[#B8C0CF]">Analizar partida</strong>), se detectará si saliste de la teoría y Stockfish revisará tus jugadas.
+              Al terminar la partida, se detectará si saliste de la teoría y Stockfish revisará tus jugadas.
             </p>
           )}
 
@@ -2451,6 +2454,7 @@ export function PracticeAiView({
           )}
         </div>
       </aside>
+      )}
     </main>
   );
 }

@@ -9,9 +9,9 @@ interface TopBarProps {
 export function TopBar({ activeView, onChangeView }: TopBarProps) {
   const navItems: Array<{ id: AppView; label: string }> = [
     { id: 'study', label: 'Estudio' },
-    { id: 'search', label: 'Buscar' },
+    { id: 'search', label: 'Repertorio' },
     { id: 'train', label: 'Entrenar' },
-    { id: 'practice', label: 'Practicar IA' },
+    { id: 'practice', label: 'Practicar' },
     { id: 'my-games', label: 'Mis partidas' },
   ];
 

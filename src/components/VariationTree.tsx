@@ -1,14 +1,10 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUp,
-  ChevronLeft,
-  ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
   GitBranch,
   MessageSquareText,
-  SkipBack,
-  SkipForward,
   Trash2,
 } from 'lucide-react';
 import type { BookSource, ImportedLine, VariationNode } from '../types/database';
@@ -215,9 +211,6 @@ export function VariationTree({
   activeLineId,
   currentNormalizedFen,
   activeSourceFilter,
-  canGoBack = false,
-  canGoForward = false,
-  canGoEnd = false,
   onToggleSourceFilter,
   onSelectAllSources,
   onSelectNode,
@@ -226,10 +219,6 @@ export function VariationTree({
   onDeleteLines,
   onPromoteVariation,
   onRequestDeleteFromHere,
-  onGoFirst,
-  onGoBack,
-  onGoForward,
-  onGoEnd,
 }: VariationTreeProps) {
   const [selectedLineId, setSelectedLineId] = useState<string>('');
   const [showVariations, setShowVariations] = useState<boolean>(true);
@@ -613,58 +602,43 @@ export function VariationTree({
     );
   };
 
-  const hasBottomNav = Boolean(onGoFirst || onGoBack || onGoForward || onGoEnd);
-
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {/* Zone 2: Source filters */}
-      <div className="shrink-0 border-b border-white/[0.08] bg-[#14171D] px-3 py-2">
-        <div className="mb-1.5 flex items-center justify-between gap-2">
+      <div className="shrink-0 border-b border-white/[0.08] bg-[#14171D] px-3 py-1.5">
+        <div className="mb-1 flex items-center justify-between gap-2">
           <span className="text-[11px] font-medium text-[#8F98AB]">Fuentes</span>
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={onSelectAllSources}
-              className="whitespace-nowrap text-[11px] text-[#8F98AB] transition-colors hover:text-[#ECEEF2]"
-            >
-              Todas
-            </button>
-            <span className="text-[#454D5C]" aria-hidden="true">·</span>
-            <button
-              type="button"
-              onClick={() => setShowVariations((v) => !v)}
-              title={showVariations ? 'Ocultar bandas de variantes' : 'Mostrar bandas de variantes'}
-              className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11px] text-[#8F98AB] transition-colors hover:bg-white/[0.06] hover:text-[#ECEEF2]"
-            >
-              {showVariations ? (
-                <ChevronsDownUp className="h-3 w-3" aria-hidden="true" />
-              ) : (
-                <ChevronsUpDown className="h-3 w-3" aria-hidden="true" />
-              )}
-              <span>{showVariations ? 'Ocultar var.' : 'Ver var.'}</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={onSelectAllSources}
+            className="whitespace-nowrap text-[11px] text-[#8F98AB] transition-colors hover:text-[#ECEEF2]"
+          >
+            Todas
+          </button>
         </div>
         <div className="flex flex-wrap gap-1">
           {sources.map((src) => {
             const active = activeSourceFilter.has(src.id);
             const count = countBySource.get(src.id) ?? 0;
+            const isEmpty = count === 0;
             return (
               <button
                 key={src.id}
                 type="button"
                 onClick={() => onToggleSourceFilter(src.id)}
-                className={`inline-flex items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#C9A462]/70 ${
-                  active
-                    ? 'bg-[#222731] text-[#ECEEF2]'
-                    : 'bg-transparent text-[#677084] hover:bg-white/[0.04] hover:text-[#9BA3B4]'
+                className={`inline-flex items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] font-medium transition-all focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#C9A462]/70 ${
+                  isEmpty
+                    ? 'bg-transparent text-[#677084] opacity-40 hover:opacity-75'
+                    : active
+                      ? 'bg-[#222731] text-[#ECEEF2]'
+                      : 'bg-transparent text-[#677084] hover:bg-white/[0.04] hover:text-[#9BA3B4]'
                 }`}
               >
                 <span
                   aria-hidden="true"
                   className="h-1.5 w-1.5 rounded-full"
                   style={{
-                    backgroundColor: active ? src.accentColor : '#454D5C',
+                    backgroundColor: active && !isEmpty ? src.accentColor : '#454D5C',
                   }}
                 />
                 <span>{src.shortLabel}</span>
@@ -678,7 +652,7 @@ export function VariationTree({
       </div>
 
       {/* Zone 3: Custom Dark-Mode Hierarchical Chapter / Line Selector */}
-      <div className="shrink-0 border-b border-white/[0.09] bg-[#161920] px-3 py-2.5">
+      <div className="shrink-0 border-b border-white/[0.09] bg-[#161920] px-3 py-1.5">
         <LineHierarchySelector
           visibleLines={visibleLines}
           sources={sources}
@@ -692,7 +666,26 @@ export function VariationTree({
         />
       </div>
 
-      {/* Zone 4: Classic 3-column Lichess Study Move Table (independent vertical scroll) */}
+      {/* Discreet variation toggle aligned right directly above the move table */}
+      {currentLine && currentLine.rootNodes.length > 0 && (
+        <div className="flex shrink-0 items-center justify-end border-b border-white/[0.05] bg-[#12151B] px-2.5 py-0.5">
+          <button
+            type="button"
+            onClick={() => setShowVariations((v) => !v)}
+            title={showVariations ? 'Ocultar bandas de variantes' : 'Mostrar bandas de variantes'}
+            className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[10.5px] font-medium text-[#7C8699] transition-colors hover:bg-white/[0.05] hover:text-[#D2D8E4]"
+          >
+            {showVariations ? (
+              <ChevronsDownUp className="h-3 w-3" aria-hidden="true" />
+            ) : (
+              <ChevronsUpDown className="h-3 w-3" aria-hidden="true" />
+            )}
+            <span>{showVariations ? 'Ocultar var.' : 'Ver var.'}</span>
+          </button>
+        </div>
+      )}
+
+      {/* Zone 4: Classic 3-column Lichess Study Move Table (independent vertical scroll to bottom edge) */}
       <div className="study-scroll min-h-0 flex-1 overflow-y-auto bg-[#12151B]">
         {!currentLine ? (
           <div className="px-4 py-8 text-center">
@@ -814,52 +807,6 @@ export function VariationTree({
           >
             <ArrowUp className="h-3.5 w-3.5 shrink-0 text-[#E8C98A]" aria-hidden="true" />
             <span>Convertir en variante principal</span>
-          </button>
-        </div>
-      )}
-
-      {/* Zone 5: Compact Lichess-style bottom navigation bar */}
-      {hasBottomNav && (
-        <div className="flex shrink-0 items-center justify-center gap-1 border-t border-white/[0.08] bg-[#161920] px-2 py-1.5">
-          <button
-            type="button"
-            onClick={onGoFirst}
-            disabled={!canGoBack}
-            title="Inicio (Home)"
-            aria-label="Ir al inicio"
-            className="flex h-7 w-9 items-center justify-center rounded text-[#A9B2C3] transition-colors hover:bg-white/[0.08] hover:text-[#ECEEF2] disabled:opacity-30 disabled:hover:bg-transparent"
-          >
-            <SkipBack className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            onClick={onGoBack}
-            disabled={!canGoBack}
-            title="Jugada anterior (←)"
-            aria-label="Jugada anterior"
-            className="flex h-7 w-10 items-center justify-center rounded text-[#A9B2C3] transition-colors hover:bg-white/[0.08] hover:text-[#ECEEF2] disabled:opacity-30 disabled:hover:bg-transparent"
-          >
-            <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            onClick={onGoForward}
-            disabled={!canGoForward}
-            title="Jugada siguiente (→)"
-            aria-label="Jugada siguiente"
-            className="flex h-7 w-10 items-center justify-center rounded text-[#A9B2C3] transition-colors hover:bg-white/[0.08] hover:text-[#ECEEF2] disabled:opacity-30 disabled:hover:bg-transparent"
-          >
-            <ChevronRight className="h-4 w-4" aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            onClick={onGoEnd}
-            disabled={!canGoEnd}
-            title="Final de línea (End)"
-            aria-label="Ir al final de la línea"
-            className="flex h-7 w-9 items-center justify-center rounded text-[#A9B2C3] transition-colors hover:bg-white/[0.08] hover:text-[#ECEEF2] disabled:opacity-30 disabled:hover:bg-transparent"
-          >
-            <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
       )}

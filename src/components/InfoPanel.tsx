@@ -1,15 +1,15 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
   ArrowUp,
   Check,
   ChevronRight,
+  FileCode2,
   GitBranch,
   MessageSquareText,
-  Pencil,
   Star,
-  X,
+  Trash2,
 } from 'lucide-react';
 import type {
   BookSource,
@@ -30,6 +30,7 @@ import {
   getCommentFontClass,
 } from '../lib/studyHelpers';
 import { canPromoteNodeToMainLine } from '../lib/promoteVariation';
+import { getEditableNodeComment } from '../lib/studyEdit';
 import type { PrioritizedContinuationInfo } from '../lib/studyContinuationPriority';
 
 interface InfoPanelProps {
@@ -51,10 +52,14 @@ interface InfoPanelProps {
     updates: { chapter: string; page: string; section: string; sourceId: string }
   ) => void;
   onPromoteVariation?: (node: VariationNode, line: ImportedLine) => void;
+  isEditMode?: boolean;
+  onUpdateNodeComment?: (nodeId: string, line: ImportedLine, newComment: string) => void;
+  onRequestDeleteFromHere?: (node: VariationNode, line: ImportedLine) => void;
+  onOpenPgnPreview?: () => void;
 }
 
 export function InfoPanel({
-  currentFen,
+  currentFen: _currentFen,
   positionRecord,
   continuationMeta,
   hasActiveChapterMoves = false,
@@ -66,33 +71,16 @@ export function InfoPanel({
   onChangeCommentFontSize,
   onUpdateLineStudyMeta,
   onPlayContinuation,
-  onJumpToEntry,
-  onUpdateLineProvenance,
+  onJumpToEntry: _onJumpToEntry,
+  onUpdateLineProvenance: _onUpdateLineProvenance,
   onPromoteVariation,
+  isEditMode = false,
+  onUpdateNodeComment,
+  onRequestDeleteFromHere,
+  onOpenPgnPreview,
 }: InfoPanelProps) {
-  const [editingLineId, setEditingLineId] = useState<string | null>(null);
-  const [draftChapter, setDraftChapter] = useState('');
-  const [draftPage, setDraftPage] = useState('');
-  const [draftSection, setDraftSection] = useState('');
-  const [draftSourceId, setDraftSourceId] = useState('');
-
-  const startEditing = (line: ImportedLine) => {
-    setEditingLineId(line.id);
-    setDraftChapter(line.provenance.chapter);
-    setDraftPage(line.provenance.page);
-    setDraftSection(line.provenance.section ?? '');
-    setDraftSourceId(line.sourceId);
-  };
-
-  const saveEditing = (lineId: string) => {
-    onUpdateLineProvenance(lineId, {
-      chapter: draftChapter.trim() || 'Sin capítulo asignado',
-      page: draftPage.trim() || 'Sin página',
-      section: draftSection.trim(),
-      sourceId: draftSourceId,
-    });
-    setEditingLineId(null);
-  };
+  const [draftNodeComment, setDraftNodeComment] = useState('');
+  const [activeTab, setActiveTab] = useState<'marin' | 'notes' | 'continuations'>('marin');
 
   // Prioritize the actively selected node's entry, then list all other book entries reaching this position
   const orderedEntries = [...positionRecord.arrivingEntries].sort((a, b) => {
@@ -143,9 +131,8 @@ export function InfoPanel({
   const targetNotes = targetMeta?.notes ?? '';
   const commentFontClass = getCommentFontClass(commentFontSize);
 
-  const promotableNode = (() => {
-    if (!targetLine || !activeNodeId || !onPromoteVariation) return null;
-    if (!canPromoteNodeToMainLine(targetLine, activeNodeId)) return null;
+  const activeNodeObj = (() => {
+    if (!targetLine || !activeNodeId) return null;
     const findNode = (nodes: VariationNode[]): VariationNode | null => {
       for (const n of nodes) {
         if (n.id === activeNodeId) return n;
@@ -157,11 +144,28 @@ export function InfoPanel({
     return findNode(targetLine.rootNodes);
   })();
 
+  const promotableNode = (() => {
+    if (!targetLine || !activeNodeId || !onPromoteVariation) return null;
+    if (!canPromoteNodeToMainLine(targetLine, activeNodeId)) return null;
+    return activeNodeObj;
+  })();
+
+  const savedNodeComment = getEditableNodeComment(activeNodeObj);
+  const isNodeCommentDirty = draftNodeComment.trim() !== savedNodeComment.trim();
+
+  useEffect(() => {
+    setDraftNodeComment(savedNodeComment);
+  }, [activeNodeId, targetLine?.id, savedNodeComment]);
+
+  const hasBookComments = commentEntries.length > 0;
+  const hasPersonalNotes = targetNotes.trim().length > 0;
+  const continuationsCount = positionRecord.continuations.length;
+
   return (
-    <aside className="study-scroll flex min-h-0 flex-1 flex-col overflow-y-auto border-l border-white/[0.08] bg-[#15181E]">
-      {/* Breadcrumbs + Mastery & Favorite controls */}
+    <aside className="flex min-h-0 flex-1 flex-col overflow-hidden border-l border-white/[0.08] bg-[#15181E]">
+      {/* Fixed Header: Breadcrumbs + Promote/Edit + Mastery & Favorite controls */}
       {targetLine && (
-        <div className="space-y-2 border-b border-white/[0.08] bg-[#13161C] px-3.5 py-2.5">
+        <div className="shrink-0 space-y-2 border-b border-white/[0.08] bg-[#13161C] px-3.5 py-2.5">
           <nav
             aria-label="Ubicación en el árbol de variantes"
             className="flex flex-wrap items-center gap-1 text-[11.5px] text-[#9BA3B4]"
@@ -190,15 +194,65 @@ export function InfoPanel({
             })}
           </nav>
 
-          {promotableNode && targetLine && onPromoteVariation && (
-            <button
-              type="button"
-              onClick={() => onPromoteVariation(promotableNode, targetLine)}
-              className="flex w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-[#C9A462]/40 bg-[#C9A462]/14 px-2.5 py-1.5 text-[11.5px] font-medium text-[#F4EBD7] transition-colors hover:bg-[#C9A462]/24"
-            >
-              <ArrowUp className="h-3.5 w-3.5 shrink-0 text-[#E8C98A]" aria-hidden="true" />
-              <span>Convertir en variante principal</span>
-            </button>
+          {isEditMode && targetLine ? (
+            <div className="space-y-1.5 rounded-md border border-[#C9A462]/35 bg-[#C9A462]/[0.07] p-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10.5px] font-semibold uppercase tracking-[0.06em] text-[#E8C98A]">
+                  Modo Edición
+                </span>
+                {onOpenPgnPreview && (
+                  <button
+                    type="button"
+                    onClick={onOpenPgnPreview}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-[#D8C294] hover:bg-[#C9A462]/15 hover:text-[#FFF3D8]"
+                  >
+                    <FileCode2 className="h-3 w-3" aria-hidden="true" />
+                    Ver PGN
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {activeNodeObj && onPromoteVariation && (
+                  <button
+                    type="button"
+                    onClick={() => onPromoteVariation(activeNodeObj, targetLine)}
+                    disabled={!promotableNode}
+                    title={
+                      promotableNode
+                        ? 'Convertir esta variante en línea principal'
+                        : 'Esta jugada ya pertenece a la línea principal'
+                    }
+                    className="inline-flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded border border-[#C9A462]/40 bg-[#C9A462]/14 px-2 py-1 text-[11px] font-medium text-[#F4EBD7] transition-colors hover:bg-[#C9A462]/24 disabled:opacity-45 disabled:hover:bg-[#C9A462]/14"
+                  >
+                    <ArrowUp className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    <span>{promotableNode ? 'Promover variante' : 'Línea principal'}</span>
+                  </button>
+                )}
+                {activeNodeObj && onRequestDeleteFromHere && (
+                  <button
+                    type="button"
+                    onClick={() => onRequestDeleteFromHere(activeNodeObj, targetLine)}
+                    className="inline-flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded border border-[#E06C65]/40 bg-[#E06C65]/12 px-2 py-1 text-[11px] font-medium text-[#F3A59F] transition-colors hover:bg-[#E06C65]/22"
+                  >
+                    <Trash2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    <span>Eliminar desde aquí</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            promotableNode &&
+            targetLine &&
+            onPromoteVariation && (
+              <button
+                type="button"
+                onClick={() => onPromoteVariation(promotableNode, targetLine)}
+                className="flex w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-[#C9A462]/40 bg-[#C9A462]/14 px-2.5 py-1.5 text-[11.5px] font-medium text-[#F4EBD7] transition-colors hover:bg-[#C9A462]/24"
+              >
+                <ArrowUp className="h-3.5 w-3.5 shrink-0 text-[#E8C98A]" aria-hidden="true" />
+                <span>Convertir en variante principal</span>
+              </button>
+            )
           )}
 
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -251,12 +305,82 @@ export function InfoPanel({
         </div>
       )}
 
-      {/* Section 1: Verbatim Marin Commentary + Font Size Selector */}
-      <section className="border-b border-white/[0.08] px-3.5 py-3">
-        <div className="mb-2 flex items-center justify-between gap-2">
-          <h2 className="text-[12.5px] font-semibold text-[#ECEEF2]">
-            Comentarios de Marin
-          </h2>
+      {/* Tab Bar */}
+      <div
+        role="tablist"
+        aria-label="Secciones del panel de estudio"
+        className="flex w-full min-w-0 shrink-0 flex-nowrap items-center justify-between gap-1 overflow-hidden border-b border-white/[0.08] bg-[#13161C] px-3 pt-1.5"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'marin'}
+          onClick={() => setActiveTab('marin')}
+          className={`inline-flex min-w-0 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap border-b-2 px-1.5 py-2 text-[12px] font-medium transition-colors ${
+            activeTab === 'marin'
+              ? 'border-[#C9A462] text-[#F4EBD7]'
+              : 'border-transparent text-[#8F98AB] hover:text-[#ECEEF2]'
+          }`}
+        >
+          <span>Marin</span>
+          {hasBookComments && (
+            <span
+              className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#C9A462]"
+              title="Esta jugada tiene comentarios del libro"
+              aria-label="Con comentarios del libro"
+            />
+          )}
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'notes'}
+          onClick={() => setActiveTab('notes')}
+          className={`inline-flex min-w-0 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap border-b-2 px-1.5 py-2 text-[12px] font-medium transition-colors ${
+            activeTab === 'notes'
+              ? 'border-[#C9A462] text-[#F4EBD7]'
+              : 'border-transparent text-[#8F98AB] hover:text-[#ECEEF2]'
+          }`}
+        >
+          <span>Mis notas</span>
+          {hasPersonalNotes && (
+            <span
+              className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#5FB88A]"
+              title="Tienes apuntes guardados en esta variante"
+              aria-label="Con apuntes guardados"
+            />
+          )}
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'continuations'}
+          onClick={() => setActiveTab('continuations')}
+          className={`inline-flex min-w-0 shrink-0 items-center justify-center gap-1 whitespace-nowrap border-b-2 px-1.5 py-2 text-[12px] font-medium transition-colors ${
+            activeTab === 'continuations'
+              ? 'border-[#C9A462] text-[#F4EBD7]'
+              : 'border-transparent text-[#8F98AB] hover:text-[#ECEEF2]'
+          }`}
+          title={`Continuaciones (${continuationsCount})`}
+        >
+          <span className="hidden xl:inline">Continuaciones</span>
+          <span className="xl:hidden">Cont.</span>
+          <span className="shrink-0 font-mono text-[11px] tabular-nums opacity-80">
+            ({continuationsCount})
+          </span>
+        </button>
+      </div>
+
+      {/* Scrollable Active Tab Content */}
+      <div className="study-scroll flex min-h-0 flex-1 flex-col overflow-y-auto">
+        {activeTab === 'marin' && (
+          <section className="flex-1 px-3.5 py-3">
+            <div className="mb-2.5 flex items-center justify-between gap-2">
+              <h2 className="text-[12.5px] font-semibold text-[#ECEEF2]">
+                Comentarios de Marin
+              </h2>
           <div
             role="group"
             aria-label="Tamaño de letra de comentarios"
@@ -283,7 +407,62 @@ export function InfoPanel({
           </div>
         </div>
 
-        {commentEntries.length === 0 ? (
+        {isEditMode && activeNodeObj && targetLine && onUpdateNodeComment ? (
+          <div className="space-y-2">
+            <label
+              htmlFor={`edit-comment-${activeNodeObj.id}`}
+              className="block text-[11.5px] text-[#9BA3B4]"
+            >
+              Editar comentario de{' '}
+              <span className="font-mono font-semibold text-[#F4EBD7]">
+                {activeNodeObj.turn === 'w'
+                  ? `${activeNodeObj.moveNumber}. ${activeNodeObj.san}`
+                  : `${activeNodeObj.moveNumber}... ${activeNodeObj.san}`}
+              </span>
+            </label>
+            <textarea
+              id={`edit-comment-${activeNodeObj.id}`}
+              value={draftNodeComment}
+              onChange={(e) => setDraftNodeComment(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && isNodeCommentDirty) {
+                  e.preventDefault();
+                  onUpdateNodeComment(activeNodeObj.id, targetLine, draftNodeComment);
+                }
+              }}
+              rows={4}
+              placeholder="Escribe o corrige la anotación teórica de esta jugada..."
+              className={`w-full resize-y rounded-md border border-[#C9A462]/35 bg-[#101318] px-2.5 py-2 font-serif text-[#ECEEF2] placeholder:font-sans placeholder:text-[#5B6374] focus:border-[#C9A462]/70 focus:outline-none ${commentFontClass}`}
+            />
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10.5px] text-[#6E778A]">
+                {isNodeCommentDirty ? 'Cambios sin guardar' : 'Guardado en el árbol y PGN'}
+              </span>
+              <div className="flex items-center gap-1.5">
+                {isNodeCommentDirty && (
+                  <button
+                    type="button"
+                    onClick={() => setDraftNodeComment(savedNodeComment)}
+                    className="rounded px-2 py-1 text-[11.5px] text-[#9BA3B4] hover:text-[#ECEEF2]"
+                  >
+                    Descartar
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={!isNodeCommentDirty}
+                  onClick={() =>
+                    onUpdateNodeComment(activeNodeObj.id, targetLine, draftNodeComment)
+                  }
+                  className="inline-flex items-center gap-1 rounded bg-[#C9A462] px-2.5 py-1 text-[11.5px] font-semibold text-[#111317] transition-colors hover:bg-[#D8B779] disabled:opacity-40"
+                >
+                  <Check className="h-3 w-3" aria-hidden="true" />
+                  <span>Guardar</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : commentEntries.length === 0 ? (
           <p className="text-[13px] leading-relaxed text-[#7C8699]">
             {positionRecord.isDocumented
               ? 'No hay comentarios asociados directamente a esta jugada.'
@@ -332,44 +511,52 @@ export function InfoPanel({
           </div>
         )}
 
-        {/* Personal Notes ("Mis notas") strictly separated from Marin's verbatim text */}
-        {targetLine && (
-          <div className="mt-3.5 border-t border-white/[0.06] pt-3">
-            <div className="mb-1 flex items-baseline justify-between gap-2">
-              <label
-                htmlFor={`personal-notes-${targetLine.id}`}
-                className="text-[11.5px] font-medium text-[#C9A462]"
-              >
-                Mis notas
-              </label>
-              <span className="text-[10.5px] text-[#6E778A]">
-                Auto-guardado
+          </section>
+        )}
+
+        {activeTab === 'notes' && (
+          <section className="flex min-h-0 flex-1 flex-col p-3.5">
+            {targetLine ? (
+              <div className="flex min-h-0 flex-1 flex-col rounded-lg border border-[#C9A462]/35 bg-[#C9A462]/[0.06] p-3.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]">
+                <div className="mb-2.5 flex shrink-0 items-center justify-between gap-2">
+                  <label
+                    htmlFor={`personal-notes-${targetLine.id}`}
+                    className="text-[12.5px] font-semibold tracking-[0.01em] text-[#E8C98A]"
+                  >
+                    Mis notas
+                  </label>
+                  <span className="text-[11px] font-medium text-[#9BA3B4]">
+                    Auto-guardado
+                  </span>
+                </div>
+                <textarea
+                  id={`personal-notes-${targetLine.id}`}
+                  value={targetNotes}
+                  onChange={(e) =>
+                    onUpdateLineStudyMeta(targetLine.id, { notes: e.target.value })
+                  }
+                  placeholder="Tus apuntes propios sobre esta variante..."
+                  className="study-scroll min-h-[220px] w-full flex-1 resize-none rounded-md border border-[#C9A462]/25 bg-[#0F1218] px-3 py-2.5 text-[13.5px] leading-relaxed text-[#ECEEF2] placeholder:text-[#6B7487] focus:border-[#C9A462]/65 focus:bg-[#0D1016] focus:outline-none focus:ring-1 focus:ring-[#C9A462]/35"
+                />
+              </div>
+            ) : (
+              <p className="text-[13px] leading-relaxed text-[#7C8699]">
+                Selecciona una línea o capítulo para añadir tus apuntes personales.
+              </p>
+            )}
+          </section>
+        )}
+
+        {activeTab === 'continuations' && (
+          <section className="flex-1 px-3.5 py-3">
+            <div className="mb-2.5 flex items-baseline justify-between gap-2">
+              <h2 className="text-[12.5px] font-semibold text-[#ECEEF2]">
+                Continuaciones registradas
+              </h2>
+              <span className="font-mono text-[11.5px] tabular-nums text-[#7C8699]">
+                {continuationsCount}
               </span>
             </div>
-            <textarea
-              id={`personal-notes-${targetLine.id}`}
-              value={targetNotes}
-              onChange={(e) =>
-                onUpdateLineStudyMeta(targetLine.id, { notes: e.target.value })
-              }
-              rows={2}
-              placeholder="Tus apuntes propios sobre esta variante..."
-              className="w-full resize-y rounded-md border border-white/[0.09] bg-[#101318] px-2.5 py-1.5 text-[12px] leading-snug text-[#DCE1EC] placeholder:text-[#5B6374] focus:border-[#C9A462]/50 focus:outline-none"
-            />
-          </div>
-        )}
-      </section>
-
-      {/* Section 2: Available continuations */}
-      <section className="border-b border-white/[0.08] px-3.5 py-3">
-        <div className="mb-2 flex items-baseline justify-between gap-2">
-          <h2 className="text-[12.5px] font-semibold text-[#ECEEF2]">
-            Continuaciones registradas
-          </h2>
-          <span className="font-mono text-[11.5px] tabular-nums text-[#7C8699]">
-            {positionRecord.continuations.length}
-          </span>
-        </div>
 
         {!positionRecord.isDocumented ? (
           <div className="rounded-md border border-[#D98C5F]/25 bg-[#D98C5F]/[0.06] p-3.5">
@@ -490,177 +677,9 @@ export function InfoPanel({
             })}
           </div>
         )}
-      </section>
-
-      {/* Section 3: Provenance (Book, Volume, Chapter, Page) */}
-      <section className="px-3.5 py-3">
-        <div className="mb-2 flex items-baseline justify-between gap-2">
-          <h2 className="text-[12.5px] font-semibold text-[#ECEEF2]">
-            Procedencia editorial
-          </h2>
-          {uniqueProvenanceEntries.length > 1 && (
-            <span className="font-mono text-[11px] tabular-nums text-[#7DA2D6]">
-              {uniqueProvenanceEntries.length} registros
-            </span>
-          )}
-        </div>
-
-        {uniqueProvenanceEntries.length === 0 ? (
-          <p className="text-[12.5px] leading-relaxed text-[#7C8699]">
-            Sin registro de libro, volumen, capítulo ni página para esta posición.
-          </p>
-        ) : (
-          <div className="space-y-3">
-            {uniqueProvenanceEntries.map((entry, idx) => {
-              const isEditing = editingLineId === entry.line.id;
-              return (
-                <div
-                  key={`${entry.line.id}-${entry.node?.id ?? 'root'}-prov-${idx}`}
-                  className="rounded-md border border-white/[0.08] bg-[#111419] p-3.5"
-                >
-                  {isEditing ? (
-                    <div className="space-y-2.5">
-                      <div>
-                        <label className="mb-1 block text-[11px] text-[#8F98AB]">
-                          Libro / Volumen
-                        </label>
-                        <select
-                          value={draftSourceId}
-                          onChange={(e) => setDraftSourceId(e.target.value)}
-                          className="w-full rounded border border-white/[0.12] bg-[#0F1115] px-2 py-1.5 text-[12px] text-[#ECEEF2] focus:border-[#C9A462]/60 focus:outline-none"
-                        >
-                          {sources.map((s) => (
-                            <option key={s.id} value={s.id}>
-                              {s.shortLabel} — {s.title}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        <div>
-                          <label className="mb-1 block text-[11px] text-[#8F98AB]">
-                            Capítulo
-                          </label>
-                          <input
-                            type="text"
-                            value={draftChapter}
-                            onChange={(e) => setDraftChapter(e.target.value)}
-                            className="w-full rounded border border-white/[0.12] bg-[#0F1115] px-2 py-1.5 text-[12px] text-[#ECEEF2] focus:border-[#C9A462]/60 focus:outline-none"
-                          />
-                        </div>
-                        <div>
-                          <label className="mb-1 block text-[11px] text-[#8F98AB]">
-                            Página(s)
-                          </label>
-                          <input
-                            type="text"
-                            value={draftPage}
-                            onChange={(e) => setDraftPage(e.target.value)}
-                            className="w-full rounded border border-white/[0.12] bg-[#0F1115] px-2 py-1.5 font-mono text-[12px] text-[#ECEEF2] focus:border-[#C9A462]/60 focus:outline-none"
-                          />
-                        </div>
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-[11px] text-[#8F98AB]">
-                          Sección / Subcapítulo (opcional)
-                        </label>
-                        <input
-                          type="text"
-                          value={draftSection}
-                          onChange={(e) => setDraftSection(e.target.value)}
-                          className="w-full rounded border border-white/[0.12] bg-[#0F1115] px-2 py-1.5 text-[12px] text-[#ECEEF2] focus:border-[#C9A462]/60 focus:outline-none"
-                        />
-                      </div>
-                      <div className="flex items-center justify-end gap-2 pt-1">
-                        <button
-                          type="button"
-                          onClick={() => setEditingLineId(null)}
-                          className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11.5px] text-[#9BA3B4] hover:text-[#ECEEF2]"
-                        >
-                          <X className="h-3 w-3" />
-                          Cancelar
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => saveEditing(entry.line.id)}
-                          className="inline-flex items-center gap-1 rounded bg-[#C9A462] px-2.5 py-1 text-[11.5px] font-semibold text-[#111317] hover:bg-[#D8B779]"
-                        >
-                          <Check className="h-3 w-3" />
-                          Guardar
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <>
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <p
-                            className="text-[11.5px] font-semibold"
-                            style={{ color: entry.source.accentColor }}
-                          >
-                            {entry.source.shortLabel} · {entry.source.volume}
-                          </p>
-                          <p className="mt-0.5 font-serif text-[14px] font-medium leading-snug text-[#ECEEF2]">
-                            {entry.source.title}
-                          </p>
-                          <p className="text-[11.5px] text-[#7C8699]">
-                            {entry.source.author}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => startEditing(entry.line)}
-                          title="Editar capítulo, página o volumen de esta entrada"
-                          className="shrink-0 rounded p-1 text-[#6E778A] hover:bg-white/[0.06] hover:text-[#ECEEF2]"
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-
-                      <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 border-t border-white/[0.06] pt-2.5 text-[12px]">
-                        <dt className="text-[#6E778A]">Capítulo</dt>
-                        <dd className="text-[#D4D9E4]">{entry.effectiveChapter}</dd>
-                        <dt className="text-[#6E778A]">Página</dt>
-                        <dd className="font-mono tabular-nums text-[#D4D9E4]">
-                          {entry.effectivePage}
-                        </dd>
-                        {entry.effectiveSection && (
-                          <>
-                            <dt className="text-[#6E778A]">Sección</dt>
-                            <dd className="text-[#D4D9E4]">
-                              {entry.effectiveSection}
-                            </dd>
-                          </>
-                        )}
-                        <dt className="text-[#6E778A]">Entrada</dt>
-                        <dd className="truncate text-[#B8C0CF]">
-                          <button
-                            type="button"
-                            onClick={() => onJumpToEntry(entry)}
-                            className="text-left hover:text-[#C9A462] hover:underline"
-                          >
-                            {entry.line.title}
-                          </button>
-                        </dd>
-                      </dl>
-                    </>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+          </section>
         )}
-
-        {/* Current FEN reference */}
-        <div className="mt-5 border-t border-white/[0.06] pt-3">
-          <p className="mb-1 text-[11px] font-medium text-[#6E778A]">
-            FEN de la posición
-          </p>
-          <p className="break-all font-mono text-[11px] leading-relaxed text-[#7C8699]">
-            {currentFen}
-          </p>
-        </div>
-      </section>
+      </div>
     </aside>
   );
 }
