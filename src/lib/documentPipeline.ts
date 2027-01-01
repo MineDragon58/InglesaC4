@@ -510,6 +510,33 @@ export async function renderPdfPageToCanvas(
   }).promise;
 }
 
+export interface VisionTraceRemovedLine {
+  lineNumber: number;
+  text: string;
+  reason: string;
+}
+
+export interface VisionTraceAttempt {
+  attempt: number;
+  status: 'ok' | 'retry' | 'failed';
+  httpStatus?: number;
+  delayMs?: number;
+  reason?: string;
+}
+
+export interface VisionTraceEntry {
+  batchNumber: number;
+  pageNumbers: number[];
+  isFallback: boolean;
+  model?: string;
+  attempts: VisionTraceAttempt[];
+  rawPgnText: string;
+  cleanedPgnText: string;
+  removedLinesCount: number;
+  removedLines: VisionTraceRemovedLine[];
+  error?: string;
+}
+
 export interface VisionBatchLogEntry {
   batchNumber: number;
   pageNumbers: number[];
@@ -518,12 +545,22 @@ export interface VisionBatchLogEntry {
   durationMs: number;
   error?: string;
   message: string;
+  attempts?: number;
+  rawLength?: number;
+  cleanedLength?: number;
+  removedLinesCount?: number;
+  isFallback?: boolean;
 }
 
 export interface VisionPageResult {
   pageNumber: number;
   pgnText: string;
   error?: string;
+  rawPgnText?: string;
+  sourcePages?: number[];
+  wasFallback?: boolean;
+  attempts?: number;
+  removedLinesCount?: number;
 }
 
 export interface VisionTranscriptionBatchResult {
@@ -532,6 +569,9 @@ export interface VisionTranscriptionBatchResult {
   failedPages: VisionPageResult[];
   succeededCount: number;
   batchLogs: VisionBatchLogEntry[];
+  trace?: {
+    rawBatchOutputs: VisionTraceEntry[];
+  };
 }
 
 function escapePgnHeaderValue(value: string): string {
@@ -685,6 +725,7 @@ export async function transcribePdfPagesWithVision(
   const results: VisionPageResult[] = [];
   const bodyChunks: string[] = [];
   const batchLogs: VisionBatchLogEntry[] = [];
+  const rawBatchOutputs: VisionTraceEntry[] = [];
   const total = pageNumbers.length;
   let completed = 0;
   let succeededCount = 0;
@@ -749,6 +790,13 @@ export async function transcribePdfPagesWithVision(
 
         const payload = (await response.json().catch(() => ({}))) as {
           pgnText?: string;
+          rawPgnText?: string;
+          sanitizationAudit?: {
+            modified?: boolean;
+            removedLinesCount?: number;
+            removedLines?: VisionTraceRemovedLine[];
+          };
+          attempts?: VisionTraceAttempt[];
           error?: string;
           model?: string;
           durationMs?: number;
@@ -770,29 +818,67 @@ export async function transcribePdfPagesWithVision(
             durationMs: Math.round(performance.now() - tBatchStart),
             error: batchFailureMsg,
             message: `[Vision] Lote ${batchNumber} (${shortRangeLabel}) falló en ${apiRoundTripMs} ms: ${batchFailureMsg}`,
+            isFallback: false,
           };
+          rawBatchOutputs.push({
+            batchNumber,
+            pageNumbers: [...batchPages],
+            isFallback: false,
+            attempts: payload.attempts ?? [],
+            rawPgnText: payload.rawPgnText ?? '',
+            cleanedPgnText: '',
+            removedLinesCount: 0,
+            removedLines: [],
+            error: batchFailureMsg,
+          });
           console.warn(failEntry.message);
           batchLogs.push(failEntry);
           options?.onBatchLog?.(failEntry);
         } else {
           const effectiveDuration = payload.durationMs ?? apiRoundTripMs;
+          const pgnText = (payload.pgnText ?? '').trim();
+          const rawPgnText = payload.rawPgnText ?? pgnText;
+          const attempts = payload.attempts ?? [];
+          const removedLinesCount = payload.sanitizationAudit?.removedLinesCount ?? 0;
+          const removedLines = payload.sanitizationAudit?.removedLines ?? [];
+
           const okEntry: VisionBatchLogEntry = {
             batchNumber,
             pageNumbers: batchPages,
             pageLabel: shortRangeLabel,
             model: payload.model,
             durationMs: effectiveDuration,
+            attempts: attempts.length || 1,
+            rawLength: rawPgnText.length,
+            cleanedLength: pgnText.length,
+            removedLinesCount,
+            isFallback: false,
             message: `[Vision] Lote ${batchNumber} (${shortRangeLabel}) procesado con Gemini en ${effectiveDuration} ms`,
           };
+          rawBatchOutputs.push({
+            batchNumber,
+            pageNumbers: [...batchPages],
+            isFallback: false,
+            model: payload.model,
+            attempts,
+            rawPgnText,
+            cleanedPgnText: pgnText,
+            removedLinesCount,
+            removedLines,
+          });
           console.info(okEntry.message);
           batchLogs.push(okEntry);
           options?.onBatchLog?.(okEntry);
 
-          const pgnText = (payload.pgnText ?? '').trim();
           batchPages.forEach((pageNumber, idx) => {
             results.push({
               pageNumber,
               pgnText: idx === 0 ? pgnText : '',
+              rawPgnText: idx === 0 ? rawPgnText : '',
+              sourcePages: [...batchPages],
+              wasFallback: false,
+              attempts: attempts.length || 1,
+              removedLinesCount,
             });
           });
           if (pgnText) {
@@ -811,8 +897,20 @@ export async function transcribePdfPagesWithVision(
           pageLabel: shortRangeLabel,
           durationMs: Math.round(performance.now() - tBatchStart),
           error: batchFailureMsg,
+          isFallback: false,
           message: `[Vision] Lote ${batchNumber} (${shortRangeLabel}) error de red: ${batchFailureMsg}`,
         };
+        rawBatchOutputs.push({
+          batchNumber,
+          pageNumbers: [...batchPages],
+          isFallback: false,
+          attempts: [],
+          rawPgnText: '',
+          cleanedPgnText: '',
+          removedLinesCount: 0,
+          removedLines: [],
+          error: batchFailureMsg,
+        });
         console.warn(errEntry.message);
         batchLogs.push(errEntry);
         options?.onBatchLog?.(errEntry);
@@ -872,6 +970,13 @@ export async function transcribePdfPagesWithVision(
               });
               const singlePayload = (await singleResp.json().catch(() => ({}))) as {
                 pgnText?: string;
+                rawPgnText?: string;
+                sanitizationAudit?: {
+                  modified?: boolean;
+                  removedLinesCount?: number;
+                  removedLines?: VisionTraceRemovedLine[];
+                };
+                attempts?: VisionTraceAttempt[];
                 error?: string;
                 model?: string;
                 durationMs?: number;
@@ -889,8 +994,20 @@ export async function transcribePdfPagesWithVision(
                   pageLabel: `${singleShort} (fallback)`,
                   durationMs: singleDuration,
                   error: singleErr,
+                  isFallback: true,
                   message: `[Vision] Reintento individual (${singleShort}) falló en ${singleDuration} ms: ${singleErr}`,
                 };
+                rawBatchOutputs.push({
+                  batchNumber,
+                  pageNumbers: [pNum],
+                  isFallback: true,
+                  attempts: singlePayload.attempts ?? [],
+                  rawPgnText: singlePayload.rawPgnText ?? '',
+                  cleanedPgnText: '',
+                  removedLinesCount: 0,
+                  removedLines: [],
+                  error: singleErr,
+                });
                 console.warn(singleFailLog.message);
                 batchLogs.push(singleFailLog);
                 options?.onBatchLog?.(singleFailLog);
@@ -899,6 +1016,8 @@ export async function transcribePdfPagesWithVision(
                   pageNumber: pNum,
                   pgnText: '',
                   error: singleErr,
+                  sourcePages: [pNum],
+                  wasFallback: true,
                 });
                 bodyChunks.push(
                   `{[%page ${singleLabel}] Pendiente de reintentar: ${singleErr.replace(/[{}]/g, '')}}`
@@ -909,22 +1028,48 @@ export async function transcribePdfPagesWithVision(
                   quotaAbortMsg = singleErr;
                 }
               } else {
+                const pgnText = (singlePayload.pgnText ?? '').trim();
+                const rawPgnText = singlePayload.rawPgnText ?? pgnText;
+                const singleAttempts = singlePayload.attempts ?? [];
+                const removedLinesCount = singlePayload.sanitizationAudit?.removedLinesCount ?? 0;
+                const removedLines = singlePayload.sanitizationAudit?.removedLines ?? [];
+
                 const singleOkLog: VisionBatchLogEntry = {
                   batchNumber,
                   pageNumbers: [pNum],
                   pageLabel: `${singleShort} (fallback)`,
                   model: singlePayload.model,
                   durationMs: singleDuration,
+                  attempts: singleAttempts.length || 1,
+                  rawLength: rawPgnText.length,
+                  cleanedLength: pgnText.length,
+                  removedLinesCount,
+                  isFallback: true,
                   message: `[Vision] Reintento individual (${singleShort}) procesado en ${singleDuration} ms`,
                 };
+                rawBatchOutputs.push({
+                  batchNumber,
+                  pageNumbers: [pNum],
+                  isFallback: true,
+                  model: singlePayload.model,
+                  attempts: singleAttempts,
+                  rawPgnText,
+                  cleanedPgnText: pgnText,
+                  removedLinesCount,
+                  removedLines,
+                });
                 console.info(singleOkLog.message);
                 batchLogs.push(singleOkLog);
                 options?.onBatchLog?.(singleOkLog);
 
-                const pgnText = (singlePayload.pgnText ?? '').trim();
                 results.push({
                   pageNumber: pNum,
                   pgnText,
+                  rawPgnText,
+                  sourcePages: [pNum],
+                  wasFallback: true,
+                  attempts: singleAttempts.length || 1,
+                  removedLinesCount,
                 });
                 if (pgnText) {
                   succeededCount += 1;
@@ -942,8 +1087,20 @@ export async function transcribePdfPagesWithVision(
                 pageLabel: `${singleShort} (fallback)`,
                 durationMs: Math.round(performance.now() - tSingleStart),
                 error: singleErr,
+                isFallback: true,
                 message: `[Vision] Reintento individual (${singleShort}) error de red: ${singleErr}`,
               };
+              rawBatchOutputs.push({
+                batchNumber,
+                pageNumbers: [pNum],
+                isFallback: true,
+                attempts: [],
+                rawPgnText: '',
+                cleanedPgnText: '',
+                removedLinesCount: 0,
+                removedLines: [],
+                error: singleErr,
+              });
               console.warn(singleNetLog.message);
               batchLogs.push(singleNetLog);
               options?.onBatchLog?.(singleNetLog);
@@ -952,6 +1109,8 @@ export async function transcribePdfPagesWithVision(
                 pageNumber: pNum,
                 pgnText: '',
                 error: singleErr,
+                sourcePages: [pNum],
+                wasFallback: true,
               });
               bodyChunks.push(
                 `{[%page ${singleLabel}] Pendiente de reintentar: ${singleErr.replace(/[{}]/g, '')}}`
@@ -1017,5 +1176,8 @@ export async function transcribePdfPagesWithVision(
     failedPages,
     succeededCount,
     batchLogs,
+    trace: {
+      rawBatchOutputs,
+    },
   };
 }

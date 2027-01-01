@@ -16,7 +16,24 @@ import {
   getMoveNumberAndTurn,
   normalizeFen,
 } from './chessUtils';
-import { normalizePgnOcrDraft } from './pgnSanitizer';
+import { normalizePgnOcrDraft, type PgnNormalizeChange } from './pgnSanitizer';
+
+export interface PgnSanitizationRemoval {
+  lineNumber: number;
+  text: string;
+  reason:
+    | 'markdown_fence'
+    | 'chatter_prefix'
+    | 'pre_header_intro'
+    | 'trailing_after_result'
+    | 'dropped_header_after_result';
+}
+
+export interface PgnParseResultWithAudit extends PgnParseResult {
+  originalPgn: string;
+  normalizationChanges: PgnNormalizeChange[];
+  sanitizationRemovedLines: PgnSanitizationRemoval[];
+}
 
 type TokenType =
   | 'COMMENT'
@@ -79,14 +96,75 @@ const EVENT_HEADER_START_REGEX = /^\[\s*Event\s+"/i;
 const CHATTER_PREFIX_REGEX =
   /^(?:here(?:'s| is)|sure[,!:]?|sorry[,!:]?|wait\b[,!.:]?|note:|actually[,!:]?|correction:|oops[,!:]?|i(?:'ve| have| made| noticed)|let me|my bad|apologies[,!:]?|my apologies|of course[,!:]?|okay[,!:]?|ok[,!:]?|alright[,!:]?|got it[,!:]?|thanks[,!:]?|thank you|please note|important:|warning:|reminder:|aqu[íi] tienes|nota:|correcci[óo]n:|perd[óo]n[,!:]?|espera\b[,!.:]?|observaci[óo]n:|listo[,!:]?|disculpa[,!:]?|he corregido|lo siento[,!:]?|ups[,!:]?)/i;
 
+const PGN_CONTINUATION_REGEX =
+  /^(?:\{|;|\(|\)|\.\.\.|\d+\.+(?:\s|$|[A-Za-z♔♕♖♗♘♚♛♜♝♞O0]))/;
+
+function updateParserScanState(
+  line: string,
+  state: { inBraceComment: boolean; parenDepth: number }
+): void {
+  if (!state.inBraceComment && line.startsWith('%')) return;
+  for (let c = 0; c < line.length; c++) {
+    const ch = line[c];
+    if (state.inBraceComment) {
+      if (ch === '}') state.inBraceComment = false;
+      continue;
+    }
+    if (ch === ';') break;
+    if (ch === '{') {
+      state.inBraceComment = true;
+    } else if (ch === '(') {
+      state.parenDepth++;
+    } else if (ch === ')') {
+      if (state.parenDepth > 0) state.parenDepth--;
+    }
+  }
+}
+
+/**
+ * Checks whether a trimmed line outside an open multiline brace comment consists
+ * exclusively of PGN comment(s) (`{...}`, `;...`, or `%...`) with no movetext.
+ */
+function isPureCommentLine(trimmed: string): boolean {
+  if (!trimmed) return false;
+  if (trimmed.startsWith(';') || trimmed.startsWith('%')) return true;
+  if (!trimmed.startsWith('{')) return false;
+  let i = 0;
+  let inBrace = false;
+  while (i < trimmed.length) {
+    const ch = trimmed[i];
+    if (inBrace) {
+      if (ch === '}') inBrace = false;
+      i++;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === '{') {
+      inBrace = true;
+      i++;
+      continue;
+    }
+    if (ch === ';') {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
 /**
  * Finds the first closing game result token (`*`, `1-0`, `0-1`, `1/2-1/2`)
- * outside `{...}` and `;` comments on a single line.
+ * outside `{...}`, `;` comments, and `(...)` RAV variations on a single line.
  */
 function findResultTokenOutsideComments(
-  line: string
+  line: string,
+  initialParenDepth = 0
 ): { endIndex: number; remainder: string } | null {
   let inBrace = false;
+  let parenDepth = initialParenDepth;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     if (inBrace) {
@@ -98,6 +176,15 @@ function findResultTokenOutsideComments(
       inBrace = true;
       continue;
     }
+    if (ch === '(') {
+      parenDepth++;
+      continue;
+    }
+    if (ch === ')') {
+      if (parenDepth > 0) parenDepth--;
+      continue;
+    }
+    if (parenDepth > 0) continue;
     const prevOk = i === 0 || /\s/.test(line[i - 1]);
     if (!prevOk) continue;
     const m = line.slice(i).match(/^(?:1\/2-1\/2|1-0|0-1|\*)(?=\s|$)/);
@@ -111,11 +198,13 @@ function findResultTokenOutsideComments(
 
 /**
  * Removes markdown fences and stray AI chatter/self-corrections strictly outside
- * `{...}` comments, before the first `[Event]`/`[Header]`, between a closing
- * result token (`*`, `1-0`, `0-1`, `1/2-1/2`) and the next `[Event ...]`, or
- * after the final result token.
+ * `{...}` comments and `(...)` variations, while recording every removed fragment
+ * in `removedLines` and preserving valid PGN continuations after result tokens.
  */
-function sanitizeRawPgnText(raw: string): string {
+function sanitizeRawPgnTextWithAudit(raw: string): {
+  cleaned: string;
+  removedLines: PgnSanitizationRemoval[];
+} {
   const normalized = raw
     .replace(/^\uFEFF/, '')
     .replace(/\r\n/g, '\n')
@@ -124,37 +213,41 @@ function sanitizeRawPgnText(raw: string): string {
   const rawLines = normalized.split('\n');
   const hasAnyHeader = rawLines.some((l) => HEADER_LINE_REGEX.test(l.trim()));
 
-  const queue = [...rawLines];
+  const queue: Array<{ text: string; lineNumber: number }> = rawLines.map((text, idx) => ({
+    text,
+    lineNumber: idx + 1,
+  }));
   const cleaned: string[] = [];
-  let inBraceComment = false;
+  const removedLines: PgnSanitizationRemoval[] = [];
+  const scanState = { inBraceComment: false, parenDepth: 0 };
   let seenHeader = false;
   let awaitingNextHeaderAfterResult = false;
+  let sawCommentSinceResultHeader = false;
 
-  const updateBraceState = (line: string) => {
-    if (!inBraceComment && line.startsWith('%')) return;
-    for (let c = 0; c < line.length; c++) {
-      const ch = line[c];
-      if (inBraceComment) {
-        if (ch === '}') inBraceComment = false;
-      } else {
-        if (ch === ';') break;
-        if (ch === '{') inBraceComment = true;
-      }
+  const recordRemoval = (
+    lineNumber: number,
+    text: string,
+    reason: PgnSanitizationRemoval['reason']
+  ) => {
+    if (removedLines.length < 200) {
+      removedLines.push({ lineNumber, text, reason });
     }
   };
 
   while (queue.length > 0) {
-    const line = queue.shift()!;
+    const entry = queue.shift()!;
+    const line = entry.text;
     const trimmed = line.trim();
 
-    if (inBraceComment) {
+    if (scanState.inBraceComment) {
       cleaned.push(line);
-      updateBraceState(line);
+      updateParserScanState(line, scanState);
       continue;
     }
 
-    // Always strip markdown code fence lines outside comments
-    if (trimmed.includes('```')) {
+    // Always strip markdown code fence lines outside comments and RAV variations
+    if (trimmed.includes('```') && scanState.parenDepth === 0) {
+      recordRemoval(entry.lineNumber, line, 'markdown_fence');
       continue;
     }
 
@@ -167,56 +260,83 @@ function sanitizeRawPgnText(raw: string): string {
     // If a conversational leak immediately precedes an inline [Event "..."], keep the header
     const inlineEventIdx = trimmed.search(/\[\s*Event\s+"/i);
     if (inlineEventIdx > 0 && CHATTER_PREFIX_REGEX.test(trimmed)) {
-      queue.unshift(trimmed.slice(inlineEventIdx));
+      recordRemoval(entry.lineNumber, trimmed.slice(0, inlineEventIdx).trim(), 'chatter_prefix');
+      queue.unshift({ text: trimmed.slice(inlineEventIdx), lineNumber: entry.lineNumber });
       continue;
     }
 
-    const isHeader = HEADER_LINE_REGEX.test(trimmed);
+    const isHeader = scanState.parenDepth === 0 && HEADER_LINE_REGEX.test(trimmed);
     const isCommentStart =
       trimmed.startsWith('{') || trimmed.startsWith(';') || trimmed.startsWith('%');
 
     if (isHeader) {
-      if (EVENT_HEADER_START_REGEX.test(trimmed) || !awaitingNextHeaderAfterResult) {
+      if (
+        EVENT_HEADER_START_REGEX.test(trimmed) ||
+        !awaitingNextHeaderAfterResult ||
+        sawCommentSinceResultHeader
+      ) {
         seenHeader = true;
         awaitingNextHeaderAfterResult = false;
+        sawCommentSinceResultHeader = false;
         cleaned.push(line);
+      } else {
+        recordRemoval(entry.lineNumber, line, 'dropped_header_after_result');
       }
       continue;
     }
 
     // Drop stray non-header, non-comment lines before the first header in headered PGNs
     if (hasAnyHeader && !seenHeader && !isCommentStart) {
+      recordRemoval(entry.lineNumber, line, 'pre_header_intro');
       continue;
     }
 
-    // Cut any non-[Event ...] text appearing after a closing result token
+    // After a result token, preserve valid PGN continuations (comments, RAVs, numbered moves)
+    // and only drop stray conversational chatter.
     if (awaitingNextHeaderAfterResult) {
+      if (!CHATTER_PREFIX_REGEX.test(trimmed) && PGN_CONTINUATION_REGEX.test(trimmed)) {
+        if (isCommentStart) sawCommentSinceResultHeader = true;
+        awaitingNextHeaderAfterResult = false;
+      } else {
+        recordRemoval(entry.lineNumber, line, 'trailing_after_result');
+        continue;
+      }
+    }
+
+    // Drop conversational leaks outside braces and outside RAV variations
+    if (!isCommentStart && scanState.parenDepth === 0 && CHATTER_PREFIX_REGEX.test(trimmed)) {
+      recordRemoval(entry.lineNumber, line, 'chatter_prefix');
       continue;
     }
 
-    // Drop conversational leaks outside braces (even if they reference move numbers like "Oops, 12. e3")
-    if (!isCommentStart && CHATTER_PREFIX_REGEX.test(trimmed)) {
-      continue;
-    }
-
-    // Cut trailing invalid text on the same line right after *, 1-0, 0-1, or 1/2-1/2
-    const resultHit = findResultTokenOutsideComments(line);
+    // Cut trailing invalid chatter on the same line right after *, 1-0, 0-1, or 1/2-1/2
+    // strictly outside {...} comments and (...) RAV variations
+    const resultHit = findResultTokenOutsideComments(line, scanState.parenDepth);
     if (resultHit) {
       const beforeAndResult = line.slice(0, resultHit.endIndex).trimEnd();
       cleaned.push(beforeAndResult);
-      updateBraceState(beforeAndResult);
+      updateParserScanState(beforeAndResult, scanState);
       awaitingNextHeaderAfterResult = true;
-      if (resultHit.remainder && EVENT_HEADER_START_REGEX.test(resultHit.remainder)) {
-        queue.unshift(resultHit.remainder);
+      sawCommentSinceResultHeader = false;
+      if (resultHit.remainder) {
+        if (
+          !CHATTER_PREFIX_REGEX.test(resultHit.remainder) &&
+          (EVENT_HEADER_START_REGEX.test(resultHit.remainder) ||
+            PGN_CONTINUATION_REGEX.test(resultHit.remainder))
+        ) {
+          queue.unshift({ text: resultHit.remainder, lineNumber: entry.lineNumber });
+        } else {
+          recordRemoval(entry.lineNumber, resultHit.remainder, 'trailing_after_result');
+        }
       }
       continue;
     }
 
     cleaned.push(line);
-    updateBraceState(line);
+    updateParserScanState(line, scanState);
   }
 
-  return cleaned.join('\n').trim();
+  return { cleaned: cleaned.join('\n').trim(), removedLines };
 }
 
 /**
@@ -368,15 +488,19 @@ function deduplicateMoveNumberTokens(tokens: PgnToken[]): PgnToken[] {
   return out;
 }
 
-function splitPgnGames(raw: string): string[] {
-  const normalized = sanitizeRawPgnText(raw);
-  if (!normalized) return [];
+function splitPgnGamesWithAudit(raw: string): {
+  games: string[];
+  removedLines: PgnSanitizationRemoval[];
+} {
+  const { cleaned: normalized, removedLines } = sanitizeRawPgnTextWithAudit(raw);
+  if (!normalized) return { games: [], removedLines };
 
   const lines = normalized.split('\n');
   const games: string[] = [];
   let current: string[] = [];
   let inHeaders = false;
   let seenMoves = false;
+  let seenCommentOnly = false;
   let inBraceComment = false;
 
   for (let i = 0; i < lines.length; i++) {
@@ -386,18 +510,31 @@ function splitPgnGames(raw: string): string[] {
     const isHeaderLine =
       !inBraceComment &&
       /^\[\s*[A-Za-z0-9_]+\s+"(?:\\.|[^"\\])*"\s*\]\s*$/.test(trimmed);
+    const isEventHeader = isHeaderLine && EVENT_HEADER_START_REGEX.test(trimmed);
 
-    if (isHeaderLine && seenMoves && current.some((l) => l.trim().length > 0)) {
+    // Preserve split headers across page breaks: a standalone comment like `{[%page PDF p. 2]}`
+    // between `[Event "..."]` and `[White "..."]` must NOT split the header block into two games.
+    // A new `[Event "..."]` after moves or after a comment-only block starts a new game.
+    if (
+      isHeaderLine &&
+      (seenMoves || (isEventHeader && seenCommentOnly)) &&
+      current.some((l) => l.trim().length > 0)
+    ) {
       games.push(current.join('\n').trim());
       current = [];
       seenMoves = false;
+      seenCommentOnly = false;
       inHeaders = true;
     } else if (isHeaderLine) {
       inHeaders = true;
     } else if (trimmed.length > 0 && !isHeaderLine) {
-      inHeaders = false;
-      seenMoves = true;
-    } else if (trimmed.length === 0 && !inHeaders && !seenMoves) {
+      if (!inBraceComment && isPureCommentLine(trimmed)) {
+        seenCommentOnly = true;
+      } else {
+        inHeaders = false;
+        seenMoves = true;
+      }
+    } else if (trimmed.length === 0 && !inHeaders && !seenMoves && !seenCommentOnly) {
       continue;
     }
 
@@ -424,7 +561,7 @@ function splitPgnGames(raw: string): string[] {
     games.push(current.join('\n').trim());
   }
 
-  return games;
+  return { games, removedLines };
 }
 
 function parseHeadersAndBody(gameText: string): {
@@ -433,6 +570,7 @@ function parseHeadersAndBody(gameText: string): {
 } {
   const headers: Record<string, string> = {};
   const lines = gameText.split('\n');
+  const interleavedComments: string[] = [];
   let bodyStart = 0;
 
   for (let i = 0; i < lines.length; i++) {
@@ -445,16 +583,24 @@ function parseHeadersAndBody(gameText: string): {
     if (match) {
       headers[match[1]] = match[2].replace(/\\"/g, '"').replace(/\\\\/g, '\\');
       bodyStart = i + 1;
+    } else if (isPureCommentLine(trimmed)) {
+      // Keep page-marker or note comments interleaved inside split headers without
+      // prematurely ending header parsing; prepend them back to the game body verbatim.
+      interleavedComments.push(lines[i]);
+      bodyStart = i + 1;
     } else {
       bodyStart = i;
       break;
     }
   }
 
-  return {
-    headers,
-    body: lines.slice(bodyStart).join('\n'),
-  };
+  const mainBody = lines.slice(bodyStart).join('\n');
+  const body =
+    interleavedComments.length > 0
+      ? `${interleavedComments.join('\n')}${mainBody ? `\n${mainBody}` : ''}`
+      : mainBody;
+
+  return { headers, body };
 }
 
 function tokenizeMovetext(
@@ -835,9 +981,11 @@ export function buildIntegrityReport(
  * subvariations at arbitrary depth in exact original order, NAGs, comments
  * before/after moves, custom starting FENs, and all PGN headers.
  */
-export function parsePgnText(rawPgn: string, options: PgnImportOptions): PgnParseResult {
-  const normalizedPgn = normalizePgnOcrDraft(rawPgn).pgn;
-  const games = splitPgnGames(normalizedPgn);
+export function parsePgnText(rawPgn: string, options: PgnImportOptions): PgnParseResultWithAudit {
+  const normalizeResult = normalizePgnOcrDraft(rawPgn);
+  const { games, removedLines: sanitizationRemovedLines } = splitPgnGamesWithAudit(
+    normalizeResult.pgn
+  );
   const lines: ImportedLine[] = [];
   const warnings: ParseWarning[] = [];
 
@@ -1291,7 +1439,13 @@ export function parsePgnText(rawPgn: string, options: PgnImportOptions): PgnPars
         }
         if (t.type === 'SYMBOL' && !STANDALONE_GLYPH_TO_NAG[t.value]) {
           firstMoveSan = splitAttachedEvalGlyphs(extractSanAndSuffixNags(t.value).cleanSan)
-            .core.replace(/^0-0-0/, 'O-O-O')
+            .core
+            .replace(/[♔♚]/g, 'K')
+            .replace(/[♕♛]/g, 'Q')
+            .replace(/[♖♜]/g, 'R')
+            .replace(/[♗♝]/g, 'B')
+            .replace(/[♘♞]/g, 'N')
+            .replace(/^0-0-0/, 'O-O-O')
             .replace(/^0-0/, 'O-O');
           break;
         }
@@ -1310,8 +1464,9 @@ export function parsePgnText(rawPgn: string, options: PgnImportOptions): PgnPars
         const lineLabel = buildLineTitle(headers, gameIndex);
         const startLabel = `${firstMoveNumInfo.moveNumber}${firstMoveNumInfo.isBlack ? '...' : '.'} ${firstMoveSan}`;
 
-        // Search preceding parsed lines (most recent first) for a matching legal anchor position
-        const findAnchorInLine = (candidateLine: ImportedLine): VariationNode | null => {
+        // Conservative anchor resolution: collect ALL legally matching candidate nodes
+        // across preceding lines (most recent line first) and auto-link ONLY if unique.
+        const findAnchorCandidatesInLine = (candidateLine: ImportedLine): VariationNode[] => {
           const allNodes: VariationNode[] = [];
           const collectMainFirst = (nodes: VariationNode[]) => {
             if (nodes.length === 0) return;
@@ -1322,35 +1477,45 @@ export function parsePgnText(rawPgn: string, options: PgnImportOptions): PgnPars
           };
           collectMainFirst(candidateLine.rootNodes);
 
+          const matches: VariationNode[] = [];
           for (const n of allNodes) {
             if (n.moveNumber !== targetPrevMoveNum || n.turn !== targetPrevTurn) continue;
             try {
               const probe = new Chess(n.fullFenAfter);
               if (probe.move(firstMoveSan!, { strict: false })) {
-                return n;
+                matches.push(n);
               }
             } catch {
               // skip non-matching anchor
             }
           }
-          return null;
+          return matches;
         };
 
+        let ambiguousCandidateCount = 0;
         for (let lIdx = lines.length - 1; lIdx >= 0; lIdx--) {
-          const anchor = findAnchorInLine(lines[lIdx]);
-          if (anchor) {
-            linkedAnchor = { line: lines[lIdx], node: anchor };
+          const matches = findAnchorCandidatesInLine(lines[lIdx]);
+          if (matches.length === 1) {
+            linkedAnchor = { line: lines[lIdx], node: matches[0] };
+            break;
+          }
+          if (matches.length > 1) {
+            ambiguousCandidateCount = matches.length;
             break;
           }
         }
 
         if (!linkedAnchor) {
-          // Preserve raw continuation for manual review without aborting the chapter or flooding illegal_move errors
+          // Preserve raw continuation for manual review without aborting the chapter or guessing
+          const reasonMsg =
+            ambiguousCandidateCount > 1
+              ? `Ambigüedad de continuidad en "${lineLabel}" (empieza en ${startLabel} sin [FEN]): ${ambiguousCandidateCount} posiciones candidatas legales encontradas. No se enlazó automáticamente; conservado para revisión manual.`
+              : `Fragmento de continuación "${lineLabel}" (empieza en ${startLabel} sin [FEN]) conservado para revisión manual sin abortar el capítulo.`;
           warnings.push({
             gameIndex,
             severity: 'warning',
             category: 'unknown_token',
-            message: `Fragmento de continuación "${lineLabel}" (empieza en ${startLabel} sin [FEN]) conservado para revisión manual sin abortar el capítulo.`,
+            message: reasonMsg,
             token: startLabel,
           });
           lines.push({
@@ -1502,6 +1667,9 @@ export function parsePgnText(rawPgn: string, options: PgnImportOptions): PgnPars
     totalComments: aggComments,
     totalNags: aggNags,
     integrityReport,
+    originalPgn: rawPgn,
+    normalizationChanges: normalizeResult.changes,
+    sanitizationRemovedLines,
   };
 }
 

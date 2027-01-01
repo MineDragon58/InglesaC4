@@ -1803,11 +1803,11 @@ export default function App() {
     activeView === 'library' || activeView === 'sources' || activeView === 'import';
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[#0F1115] text-[#ECEEF2]">
+    <div className="flex h-screen flex-col overflow-hidden bg-[#0F1115] text-[#ECEEF2] max-md:w-full max-md:overflow-x-hidden">
       <TopBar activeView={activeView} onChangeView={setActiveView} />
 
       {/* Mobile Primary View Switcher */}
-      <div className="flex shrink-0 items-center gap-1 border-b border-white/[0.08] bg-[#12151B] px-3 py-1.5 sm:hidden">
+      <div className="mobile-tabs-scroll flex shrink-0 items-center gap-1 border-b border-white/[0.08] bg-[#12151B] px-3 py-1.5 max-md:px-2 sm:hidden">
         {(
           [
             { id: 'home', label: 'Inicio' },
@@ -1825,7 +1825,7 @@ export default function App() {
               key={tab.id}
               type="button"
               onClick={() => setActiveView(tab.id)}
-              className={`flex-1 rounded px-1.5 py-1.5 text-[12px] font-medium transition-colors ${
+              className={`flex-1 rounded px-1.5 py-1.5 text-[12px] font-medium transition-colors max-md:flex-none max-md:shrink-0 max-md:whitespace-nowrap max-md:px-2.5 ${
                 active ? 'bg-[#20242E] text-[#ECEEF2]' : 'text-[#8F98AB]'
               }`}
             >
@@ -1853,7 +1853,7 @@ export default function App() {
       {activeView === 'study' && (
         <>
           {/* Mobile Study Pane Switcher */}
-          <div className="flex shrink-0 items-center border-b border-white/[0.08] bg-[#15181E] px-3 py-1.5 lg:hidden">
+          <div className="flex shrink-0 items-center border-b border-white/[0.08] bg-[#15181E] px-3 py-1.5 max-md:hidden lg:hidden">
             {(
               [
                 { id: 'tree', label: 'Índice' },
@@ -1876,12 +1876,12 @@ export default function App() {
             ))}
           </div>
 
-          <main className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[268px_minmax(0,1fr)_280px] xl:grid-cols-[288px_minmax(0,1fr)_300px]">
+          <main className="grid min-h-0 flex-1 grid-cols-1 max-md:flex max-md:flex-col max-md:overflow-y-auto max-md:overflow-x-hidden lg:grid-cols-[268px_minmax(0,1fr)_280px] xl:grid-cols-[288px_minmax(0,1fr)_300px]">
             {/* Always-visible compact Variation Tree on desktop */}
             <aside
               className={`${
                 mobilePane === 'tree' ? 'flex' : 'hidden'
-              } min-h-0 flex-col border-r border-white/[0.08] bg-[#15181E] lg:flex`}
+              } min-h-0 flex-col border-r border-white/[0.08] bg-[#15181E] max-md:order-3 max-md:flex max-md:w-full max-md:shrink-0 max-md:border-r-0 max-md:border-t max-md:border-white/[0.08] lg:flex`}
             >
               <SequenceSearch
                 onSearchSequence={handleSearchSequence}
@@ -1921,7 +1921,7 @@ export default function App() {
             <section
               className={`${
                 mobilePane === 'board' ? 'flex' : 'hidden'
-              } min-h-0 flex-col overflow-y-auto bg-[#0F1115] lg:flex`}
+              } min-h-0 flex-col overflow-y-auto bg-[#0F1115] max-md:order-1 max-md:flex max-md:w-full max-md:shrink-0 max-md:overflow-visible lg:flex`}
             >
               <StudyBoard
                 currentFen={currentFen}
@@ -1974,7 +1974,7 @@ export default function App() {
             <div
               className={`${
                 mobilePane === 'info' ? 'flex' : 'hidden'
-              } min-h-0 flex-col lg:flex`}
+              } min-h-0 flex-col max-md:order-2 max-md:flex max-md:w-full max-md:shrink-0 lg:flex`}
             >
               <InfoPanel
                 currentFen={currentFen}

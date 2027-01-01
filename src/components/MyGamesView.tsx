@@ -566,9 +566,9 @@ export function MyGamesView({
   const lichessUrl = `https://lichess.org/analysis/${currentFen.trim().replace(/\s+/g, '_')}`;
 
   return (
-    <main className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto bg-[#0F1115] lg:grid-cols-[268px_minmax(0,1fr)_272px] lg:overflow-hidden xl:grid-cols-[284px_minmax(0,1fr)_292px]">
+    <main className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto bg-[#0F1115] max-md:overflow-x-hidden lg:grid-cols-[268px_minmax(0,1fr)_272px] lg:overflow-hidden xl:grid-cols-[284px_minmax(0,1fr)_292px]">
       {/* Left Sidebar: My Games Library & Import */}
-      <aside className="flex min-w-0 flex-col overflow-hidden border-b border-white/[0.08] bg-[#15181E] lg:min-h-0 lg:border-r lg:border-b-0">
+      <aside className="flex min-w-0 flex-col overflow-hidden border-b border-white/[0.08] bg-[#15181E] max-md:order-3 max-md:w-full lg:min-h-0 lg:border-r lg:border-b-0">
         <div className="flex min-w-0 flex-col gap-2.5 border-b border-white/[0.08] p-3">
           <div className="flex min-w-0 items-center justify-between gap-2">
             <div className="min-w-0">
@@ -938,8 +938,8 @@ export function MyGamesView({
       </aside>
 
       {/* Center Column: Board Viewer */}
-      <section className="flex min-h-0 min-w-0 flex-col items-center justify-center px-3 py-3 lg:overflow-y-auto lg:px-5">
-        <div className="flex w-full max-w-[min(720px,calc(100vh-195px))] flex-col gap-2">
+      <section className="flex min-h-0 min-w-0 flex-col items-center justify-center px-3 py-3 max-md:order-1 max-md:w-full max-md:px-2.5 max-md:py-3 lg:overflow-y-auto lg:px-5">
+        <div className="flex w-full max-w-[min(720px,calc(100vh-195px))] flex-col gap-2 max-md:max-w-full">
           {/* Header status + active game color & delete controls */}
           <div className="flex min-h-[28px] flex-wrap items-center justify-between gap-2 text-[12.5px]">
             {activeGame ? (
@@ -1065,7 +1065,7 @@ export function MyGamesView({
           )}
 
           {/* Chessboard */}
-          <div className="relative mx-auto aspect-square w-full max-w-[min(720px,calc(100vh-195px))] overflow-hidden rounded-[6px] border border-white/[0.12] bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)]">
+          <div className="relative mx-auto aspect-square w-full max-w-[min(720px,calc(100vh-195px))] overflow-hidden rounded-[6px] border border-white/[0.12] bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)] max-md:max-w-full">
             <Chessboard
               options={{
                 id: 'my-games-board',
@@ -1188,7 +1188,7 @@ export function MyGamesView({
       </section>
 
       {/* Right Panel: Repertoire Comparison Summary + Move List */}
-      <aside className="flex min-h-0 min-w-0 flex-col overflow-hidden border-t border-white/[0.08] bg-[#15181E] lg:border-t-0 lg:border-l">
+      <aside className="flex min-h-0 min-w-0 flex-col overflow-hidden border-t border-white/[0.08] bg-[#15181E] max-md:order-2 max-md:w-full lg:border-t-0 lg:border-l">
         {/* Repertoire Comparison Summary */}
         <div className="study-scroll max-h-[54%] min-w-0 overflow-y-auto overflow-x-hidden break-words border-b border-white/[0.08] p-3">
           <div className="flex min-w-0 items-center gap-2 text-[#C9A462]">

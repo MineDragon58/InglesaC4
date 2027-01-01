@@ -1,3 +1,9 @@
+export interface PgnNormalizeChange {
+  original: string;
+  normalized: string;
+  reason: 'novelty' | 'trailing_punctuation' | 'spacing';
+}
+
 export interface PgnNormalizeStats {
   novelties: number;
   trailingPunctuation: number;
@@ -9,6 +15,7 @@ export interface PgnNormalizeResult {
   pgn: string;
   stats: PgnNormalizeStats;
   summary: string;
+  changes: PgnNormalizeChange[];
 }
 
 export interface PgnSyntaxIssue {
@@ -32,17 +39,35 @@ export interface PgnSyntaxCheckResult {
   summary: string;
 }
 
+const MAX_NORMALIZE_CHANGES = 200;
 const HEADER_LINE_REGEX = /^\s*\[\s*[A-Za-z0-9_]+\s+"(?:\\.|[^"\\])*"\s*\]\s*$/;
 
 // Matches a chess SAN move stem with optional leading move number (e.g. "12." or "12..."),
-// optional !/? annotations, an optional glued novelty "N", and optional trailing dots/commas.
+// optional !/? annotations, optional evaluation glyphs (+=, =+, +-, -+, ±, ∓, ∞, =),
+// an optional glued novelty "N", and optional trailing dots/commas.
 // Note: promotion to knight ("e8=N") is NOT matched as a glued novelty because "=" is not allowed
-// before the trailing "N". Castling ("O-O", "O-O-O") and normal knight moves ("Nf3", "Nxd5")
-// are preserved untouched unless they actually end with a glued novelty "N" or trailing "."/",".
+// before the trailing "N". Castling ("O-O", "O-O-O", "0-0", "0-0-0") and normal knight moves
+// ("Nf3", "Nxd5") are preserved untouched unless they actually end with a glued novelty "N"
+// or trailing "."/",".
 const MOVE_TOKEN_REGEX =
-  /^(?<num>\d+\.{1,3})?(?<move>(?:O-O-O|O-O|[KQRBN][a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?|[a-h](?:x[a-h])?[1-8](?:=[QRBN])?)[+#]?)(?<ann>[!?]{0,2})(?<novelty>N)?(?<trail>[.,]+)?$/;
+  /^(?<num>\d+\.{1,3})?(?<move>(?:O-O-O|O-O|0-0-0|0-0|[KQRBN][a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?|[a-h](?:x[a-h])?[1-8](?:=[QRBN])?)[+#]?)(?<ann>[!?]{0,2})(?<eval>(?:\+=|=\+|\+-|-\+|±|∓|∞|=)?)(?<novelty>N)?(?<trail>[.,]+)?$/;
 
-function cleanMovetextSegment(segment: string, stats: PgnNormalizeStats): string {
+function recordChange(
+  changes: PgnNormalizeChange[],
+  original: string,
+  normalized: string,
+  reason: PgnNormalizeChange['reason']
+): void {
+  if (changes.length < MAX_NORMALIZE_CHANGES) {
+    changes.push({ original, normalized, reason });
+  }
+}
+
+function cleanMovetextSegment(
+  segment: string,
+  stats: PgnNormalizeStats,
+  changes: PgnNormalizeChange[]
+): string {
   // Process only non-whitespace tokens while keeping original whitespace/newlines/parens intact
   return segment.replace(/[^\s()]+/g, (token) => {
     // Fast skip for standalone move numbers, results, NAGs, [?] placeholder, etc.
@@ -64,6 +89,7 @@ function cleanMovetextSegment(segment: string, stats: PgnNormalizeStats): string
     const num = match.groups.num ?? '';
     const move = match.groups.move;
     const ann = match.groups.ann ?? '';
+    const evalGlyph = match.groups.eval ?? '';
     const hasNovelty = Boolean(match.groups.novelty);
     const hasTrail = Boolean(match.groups.trail);
 
@@ -76,7 +102,16 @@ function cleanMovetextSegment(segment: string, stats: PgnNormalizeStats): string
       stats.trailingPunctuation += 1;
     }
 
-    return hasNovelty ? `${num}${move}${ann} {N}` : `${num}${move}${ann}`;
+    const normalized = hasNovelty
+      ? `${num}${move}${ann}${evalGlyph} {N}`
+      : `${num}${move}${ann}${evalGlyph}`;
+    recordChange(
+      changes,
+      token,
+      normalized,
+      hasNovelty ? 'novelty' : 'trailing_punctuation'
+    );
+    return normalized;
   });
 }
 
@@ -124,9 +159,10 @@ export function normalizePgnOcrDraft(rawPgn: string): PgnNormalizeResult {
     spacing: 0,
     totalChanges: 0,
   };
+  const changes: PgnNormalizeChange[] = [];
 
   if (!rawPgn) {
-    return { pgn: rawPgn, stats, summary: formatPgnNormalizeSummary(stats) };
+    return { pgn: rawPgn, stats, summary: formatPgnNormalizeSummary(stats), changes };
   }
 
   let result = '';
@@ -147,6 +183,7 @@ export function normalizePgnOcrDraft(rawPgn: string): PgnNormalizeResult {
         if (next && !/[\s)});]/.test(next)) {
           result += ' ';
           stats.spacing += 1;
+          recordChange(changes, `}${next}`, `} ${next}`, 'spacing');
         }
       }
       atLineStart = ch === '\n' || ch === '\r';
@@ -214,6 +251,7 @@ export function normalizePgnOcrDraft(rawPgn: string): PgnNormalizeResult {
       if (next && !/[\s)});]/.test(next)) {
         result += ' ';
         stats.spacing += 1;
+        recordChange(changes, `)${next}`, `) ${next}`, 'spacing');
       }
       atLineStart = false;
       i += 1;
@@ -231,7 +269,7 @@ export function normalizePgnOcrDraft(rawPgn: string): PgnNormalizeResult {
     }
 
     const chunk = rawPgn.slice(chunkStart, i);
-    result += cleanMovetextSegment(chunk, stats);
+    result += cleanMovetextSegment(chunk, stats, changes);
 
     if (i < len && rawPgn[i] === '\n') {
       result += '\n';
@@ -247,6 +285,7 @@ export function normalizePgnOcrDraft(rawPgn: string): PgnNormalizeResult {
     pgn: result,
     stats,
     summary: formatPgnNormalizeSummary(stats),
+    changes,
   };
 }
 

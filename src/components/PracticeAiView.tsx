@@ -1237,7 +1237,7 @@ export function PracticeAiView({
 
   return (
     <main
-      className={`grid min-h-0 flex-1 grid-cols-1 overflow-y-auto bg-[#0F1115] lg:overflow-hidden ${
+      className={`grid min-h-0 flex-1 grid-cols-1 overflow-y-auto bg-[#0F1115] max-md:overflow-x-hidden lg:overflow-hidden ${
         isImmersivePlay
           ? 'lg:grid-cols-1'
           : 'lg:grid-cols-[268px_minmax(0,1fr)_272px] xl:grid-cols-[284px_minmax(0,1fr)_292px]'
@@ -1245,7 +1245,7 @@ export function PracticeAiView({
     >
       {/* Left Sidebar: Setup & Controls */}
       {!isImmersivePlay && (
-      <aside className="flex min-w-0 flex-col gap-5 border-b border-white/[0.08] bg-[#15181E] p-5 lg:min-h-0 lg:overflow-y-auto lg:border-r lg:border-b-0">
+      <aside className="flex min-w-0 flex-col gap-5 border-b border-white/[0.08] bg-[#15181E] p-5 max-md:order-3 max-md:w-full lg:min-h-0 lg:overflow-y-auto lg:border-r lg:border-b-0">
         <div>
           <div className="flex items-center gap-2 text-[#C9A462]">
             <Bot className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -1502,12 +1502,12 @@ export function PracticeAiView({
 
       {/* Center Column: Interactive Chessboard */}
       <section
-        className={`flex min-h-0 min-w-0 flex-col items-center justify-center px-4 lg:overflow-y-auto ${
+        className={`flex min-h-0 min-w-0 flex-col items-center justify-center px-4 max-md:order-1 max-md:w-full max-md:px-2.5 max-md:py-3 lg:overflow-y-auto ${
           isImmersivePlay ? 'py-3 lg:px-6' : 'py-4 lg:px-6'
         }`}
       >
         <div
-          className={`flex w-full flex-col gap-2.5 ${
+          className={`flex w-full flex-col gap-2.5 max-md:max-w-full ${
             isImmersivePlay
               ? 'max-w-[min(780px,calc(100vh-165px))]'
               : 'max-w-[min(720px,calc(100vh-195px))]'
@@ -1709,7 +1709,7 @@ export function PracticeAiView({
 
           {/* Chessboard */}
           <div
-            className={`relative mx-auto aspect-square w-full overflow-hidden rounded-[6px] border border-white/[0.12] bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)] ${
+            className={`relative mx-auto aspect-square w-full overflow-hidden rounded-[6px] border border-white/[0.12] bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)] max-md:max-w-full ${
               isImmersivePlay
                 ? 'max-w-[min(780px,calc(100vh-165px))]'
                 : 'max-w-[min(720px,calc(100vh-195px))]'
@@ -1927,7 +1927,7 @@ export function PracticeAiView({
 
       {/* Right Panel: Moves & Post-Game Analysis */}
       {!isImmersivePlay && (
-      <aside className="flex min-h-0 min-w-0 flex-col overflow-hidden border-t border-white/[0.08] bg-[#15181E] lg:border-t-0 lg:border-l">
+      <aside className="flex min-h-0 min-w-0 flex-col overflow-hidden border-t border-white/[0.08] bg-[#15181E] max-md:order-2 max-md:w-full lg:border-t-0 lg:border-l">
         {/* Move List */}
         <div className="flex max-h-[260px] min-w-0 flex-col border-b border-white/[0.08] lg:max-h-[42%]">
           <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 border-b border-white/[0.06] px-3.5 py-2.5">

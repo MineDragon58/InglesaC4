@@ -1,6 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronDown, ChevronRight, Pencil, Search, Trash2, X } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Pencil,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type { BookSource, ImportedLine } from '../types/database';
 import { normalizeSearchText } from '../lib/searchIndex';
 
@@ -31,9 +41,65 @@ interface BranchNode {
 interface ChapterGroup {
   key: string;
   chapterLabel: string;
+  familyLabel: string;
   lines: ImportedLine[];
   roots: BranchNode[];
   totalCount: number;
+}
+
+interface FamilyGroup {
+  key: string;
+  label: string;
+  defaultLabel: string;
+  chapters: ChapterGroup[];
+  chapterCount: number;
+  totalCount: number;
+}
+
+const FAMILY_PREFS_STORAGE_KEY = 'line_hierarchy_family_prefs_v1';
+
+interface FamilyPrefs {
+  customLabels: Record<string, string>;
+  orderByVolume: Record<string, string[]>;
+}
+
+function loadFamilyPrefs(): FamilyPrefs {
+  if (typeof window === 'undefined') {
+    return { customLabels: {}, orderByVolume: {} };
+  }
+  try {
+    const raw = window.localStorage.getItem(FAMILY_PREFS_STORAGE_KEY);
+    if (!raw) return { customLabels: {}, orderByVolume: {} };
+    const parsed = JSON.parse(raw) as Partial<FamilyPrefs> | null;
+    const customLabels: Record<string, string> = {};
+    if (parsed?.customLabels && typeof parsed.customLabels === 'object') {
+      for (const [k, v] of Object.entries(parsed.customLabels)) {
+        if (typeof v === 'string' && v.trim()) {
+          customLabels[k] = v.trim();
+        }
+      }
+    }
+    const orderByVolume: Record<string, string[]> = {};
+    if (parsed?.orderByVolume && typeof parsed.orderByVolume === 'object') {
+      for (const [k, v] of Object.entries(parsed.orderByVolume)) {
+        if (Array.isArray(v)) {
+          orderByVolume[k] = v.filter((item): item is string => typeof item === 'string');
+        }
+      }
+    }
+    return { customLabels, orderByVolume };
+  } catch {
+    return { customLabels: {}, orderByVolume: {} };
+  }
+}
+
+function saveFamilyPrefs(prefs: FamilyPrefs): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(FAMILY_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage quota or privacy-mode errors
+  }
 }
 
 interface VolumeGroup {
@@ -41,6 +107,7 @@ interface VolumeGroup {
   label: string;
   accentColor?: string;
   chapters: ChapterGroup[];
+  families: FamilyGroup[];
   totalCount: number;
 }
 
@@ -161,6 +228,81 @@ function buildBranchTree(chapterLines: ImportedLine[]): BranchNode[] {
   return roots;
 }
 
+/**
+ * Deduces a presentation-only family/variant group label from a chapter title:
+ * - Ignores leading "Cap. X —" prefix and parenthetical details "(...)"
+ * - Strips trailing part/sequence numbers (e.g. "1", "2", "II", "Parte 2")
+ * - Preserves single-chapter variants with a clear name as their own group
+ * - Falls back to "Otros" only when no meaningful variant name exists
+ */
+function extractChapterFamilyName(chapterLabel: string): string {
+  const { title } = parseChapterLabel(chapterLabel);
+  const rawBase = title
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!rawBase || /^(?:sin cap[íi]tulo(?:\s+asignado)?|otros?)$/i.test(rawBase)) {
+    return 'Otros';
+  }
+
+  // Strip trailing part/index markers (e.g. "Karpov 1", "Rossolimo II", "Keres, Parte 2")
+  const withoutTrailingIndex = rawBase
+    .replace(/\s*(?:[-–—,:]\s*)?(?:parte|part|pt\.?)?\s*(?:\d+[a-z]?|[IVXLCDM]+)\s*$/i, '')
+    .trim();
+
+  // Keep the primary family segment before ":", ",", "/", or spaced dashes (preserving hyphenated names like "Anti-Siciliana")
+  const candidate = (
+    withoutTrailingIndex.split(/\s*(?::|,|\/|\s[-–—]\s)\s*/)[0] ?? withoutTrailingIndex
+  )
+    .replace(/\s*(?:[-–—,:]\s*)?(?:parte|part|pt\.?)?\s*(?:\d+[a-z]?|[IVXLCDM]+)\s*$/i, '')
+    .trim();
+
+  if (!candidate || /^\d+$/.test(candidate)) {
+    return 'Otros';
+  }
+
+  return candidate;
+}
+
+function buildFamilyGroups(sourceId: string, chapters: ChapterGroup[]): FamilyGroup[] {
+  const buckets = new Map<
+    string,
+    { label: string; chapters: ChapterGroup[]; totalCount: number }
+  >();
+
+  for (const ch of chapters) {
+    const rawLabel = extractChapterFamilyName(ch.chapterLabel);
+    const normKey = normalizeSearchText(rawLabel) || 'otros';
+    const existing = buckets.get(normKey);
+    if (existing) {
+      existing.chapters.push(ch);
+      existing.totalCount += ch.totalCount;
+    } else {
+      buckets.set(normKey, {
+        label: rawLabel,
+        chapters: [ch],
+        totalCount: ch.totalCount,
+      });
+    }
+  }
+
+  return Array.from(buckets.entries())
+    .sort(([keyA, a], [keyB, b]) => {
+      if (keyA === 'otros' && keyB !== 'otros') return 1;
+      if (keyB === 'otros' && keyA !== 'otros') return -1;
+      return naturalCompare(a.label, b.label);
+    })
+    .map(([normKey, bucket]) => ({
+      key: `${sourceId}::fam::${normKey}`,
+      label: bucket.label,
+      defaultLabel: bucket.label,
+      chapters: bucket.chapters,
+      chapterCount: bucket.chapters.length,
+      totalCount: bucket.totalCount,
+    }));
+}
+
 function buildHierarchyGroups(
   visibleLines: ImportedLine[],
   sources: BookSource[]
@@ -194,16 +336,20 @@ function buildHierarchyGroups(
       .map(([chapterLabel, chLines]) => ({
         key: `${sourceId}::${chapterLabel}`,
         chapterLabel,
+        familyLabel: extractChapterFamilyName(chapterLabel),
         lines: chLines,
         roots: buildBranchTree(chLines),
         totalCount: chLines.length,
       }));
+
+    const families = buildFamilyGroups(sourceId, chapters);
 
     volumes.push({
       sourceId,
       label: src?.volume || src?.shortLabel || src?.title || sourceId,
       accentColor: src?.accentColor,
       chapters,
+      families,
       totalCount: chapters.reduce((acc, ch) => acc + ch.totalCount, 0),
     });
   }
@@ -245,8 +391,9 @@ function countBranchNodes(nodes: BranchNode[]): number {
 function collectAncestorKeys(
   groups: VolumeGroup[],
   targetLineId: string
-): { volumeKeys: string[]; chapterKeys: string[]; branchIds: string[] } {
+): { volumeKeys: string[]; familyKeys: string[]; chapterKeys: string[]; branchIds: string[] } {
   const volumeKeys: string[] = [];
+  const familyKeys: string[] = [];
   const chapterKeys: string[] = [];
   const branchIds: string[] = [];
 
@@ -266,16 +413,19 @@ function collectAncestorKeys(
   };
 
   for (const vol of groups) {
-    for (const ch of vol.chapters) {
-      if (searchBranches(ch.roots, [])) {
-        volumeKeys.push(vol.sourceId);
-        chapterKeys.push(ch.key);
-        return { volumeKeys, chapterKeys, branchIds };
+    for (const fam of vol.families) {
+      for (const ch of fam.chapters) {
+        if (searchBranches(ch.roots, [])) {
+          volumeKeys.push(vol.sourceId);
+          familyKeys.push(fam.key);
+          chapterKeys.push(ch.key);
+          return { volumeKeys, familyKeys, chapterKeys, branchIds };
+        }
       }
     }
   }
 
-  return { volumeKeys, chapterKeys, branchIds };
+  return { volumeKeys, familyKeys, chapterKeys, branchIds };
 }
 
 function subtreeContainsLine(node: BranchNode, targetId: string | undefined): boolean {
@@ -340,17 +490,68 @@ export function LineHierarchySelector({
   const [isOpen, setIsOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [collapsedVolumes, setCollapsedVolumes] = useState<Set<string>>(() => new Set());
-  const [collapsedChapters, setCollapsedChapters] = useState<Set<string>>(() => new Set());
+  const [familyOpenOverrides, setFamilyOpenOverrides] = useState<Map<string, boolean>>(
+    () => new Map()
+  );
+  const [expandedChapters, setExpandedChapters] = useState<Set<string>>(() => new Set());
   const [collapsedBranches, setCollapsedBranches] = useState<Set<string>>(() => new Set());
   const [renameTarget, setRenameTarget] = useState<RenameTargetState | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteTargetState | null>(null);
+  const [familyPrefs, setFamilyPrefs] = useState<FamilyPrefs>(() => loadFamilyPrefs());
+  const [editingFamilyKey, setEditingFamilyKey] = useState<string | null>(null);
+  const [editingFamilyDraft, setEditingFamilyDraft] = useState('');
+  const [draggedFamily, setDraggedFamily] = useState<{
+    volumeId: string;
+    familyKey: string;
+  } | null>(null);
+  const [dragOverFamilyKey, setDragOverFamilyKey] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const renameTitleInputRef = useRef<HTMLInputElement | null>(null);
+  const familyRenameInputRef = useRef<HTMLInputElement | null>(null);
+  const editingFamilyKeyRef = useRef<string | null>(null);
+  editingFamilyKeyRef.current = editingFamilyKey;
   const containerRef = useRef<HTMLDivElement | null>(null);
 
-  const hierarchy = useMemo(
+  const baseHierarchy = useMemo(
     () => buildHierarchyGroups(visibleLines, sources),
     [visibleLines, sources]
+  );
+
+  const hierarchy = useMemo(() => {
+    return baseHierarchy.map((vol) => {
+      const savedOrder = familyPrefs.orderByVolume[vol.sourceId];
+      const orderIndex = new Map<string, number>();
+      if (savedOrder) {
+        savedOrder.forEach((key, idx) => {
+          if (!orderIndex.has(key)) orderIndex.set(key, idx);
+        });
+      }
+
+      const families = vol.families
+        .map((fam) => {
+          const custom = familyPrefs.customLabels[fam.key]?.trim();
+          return custom ? { ...fam, label: custom } : fam;
+        })
+        .sort((a, b) => {
+          const idxA = orderIndex.get(a.key);
+          const idxB = orderIndex.get(b.key);
+          if (idxA !== undefined && idxB !== undefined) return idxA - idxB;
+          if (idxA !== undefined) return -1;
+          if (idxB !== undefined) return 1;
+          return 0;
+        });
+
+      return { ...vol, families };
+    });
+  }, [baseHierarchy, familyPrefs]);
+
+  const activeAncestors = useMemo(
+    () => (currentLine ? collectAncestorKeys(hierarchy, currentLine.id) : null),
+    [hierarchy, currentLine]
+  );
+  const activeFamilyKeySet = useMemo(
+    () => new Set(activeAncestors?.familyKeys ?? []),
+    [activeAncestors]
   );
 
   const normalizedQuery = useMemo(() => normalizeSearchText(query), [query]);
@@ -361,46 +562,90 @@ export function LineHierarchySelector({
     const out: VolumeGroup[] = [];
     for (const vol of hierarchy) {
       const volMatches = normalizeSearchText(vol.label).includes(normalizedQuery);
-      const nextChapters: ChapterGroup[] = [];
+      const nextFamilies: FamilyGroup[] = [];
+      const nextChaptersAll: ChapterGroup[] = [];
 
-      for (const ch of vol.chapters) {
-        const chMatches = normalizeSearchText(ch.chapterLabel).includes(normalizedQuery);
-        if (volMatches || chMatches) {
-          nextChapters.push(ch);
-          continue;
+      for (const fam of vol.families) {
+        const famMatches = normalizeSearchText(fam.label).includes(normalizedQuery);
+        const nextFamChapters: ChapterGroup[] = [];
+
+        for (const ch of fam.chapters) {
+          const chMatches = normalizeSearchText(ch.chapterLabel).includes(normalizedQuery);
+          if (volMatches || famMatches || chMatches) {
+            nextFamChapters.push(ch);
+            continue;
+          }
+          const roots = filterBranchNodes(ch.roots, normalizedQuery);
+          if (roots.length > 0) {
+            nextFamChapters.push({
+              ...ch,
+              roots,
+              totalCount: countBranchNodes(roots),
+            });
+          }
         }
-        const roots = filterBranchNodes(ch.roots, normalizedQuery);
-        if (roots.length > 0) {
-          nextChapters.push({
-            ...ch,
-            roots,
-            totalCount: countBranchNodes(roots),
+
+        if (nextFamChapters.length > 0) {
+          nextFamilies.push({
+            ...fam,
+            chapters: nextFamChapters,
+            chapterCount: nextFamChapters.length,
+            totalCount: nextFamChapters.reduce((acc, ch) => acc + ch.totalCount, 0),
           });
+          nextChaptersAll.push(...nextFamChapters);
         }
       }
 
-      if (nextChapters.length > 0) {
+      if (nextFamilies.length > 0) {
         out.push({
           ...vol,
-          chapters: nextChapters,
-          totalCount: nextChapters.reduce((acc, ch) => acc + ch.totalCount, 0),
+          chapters: nextChaptersAll,
+          families: nextFamilies,
+          totalCount: nextChaptersAll.reduce((acc, ch) => acc + ch.totalCount, 0),
         });
       }
     }
     return out;
   }, [hierarchy, normalizedQuery]);
 
-  // Focus search box when opening; allow Escape to close modals first, then tree
   useEffect(() => {
-    if (!isOpen) return;
+    saveFamilyPrefs(familyPrefs);
+  }, [familyPrefs]);
+
+  useEffect(() => {
+    if (!editingFamilyKey) return;
     const t = window.setTimeout(() => {
-      if (!renameTarget && !deleteTarget) {
+      familyRenameInputRef.current?.focus();
+      familyRenameInputRef.current?.select();
+    }, 10);
+    return () => window.clearTimeout(t);
+  }, [editingFamilyKey]);
+
+  // Focus search box when opening; allow Escape to close modals/inline edit first, then tree
+  useEffect(() => {
+    if (!isOpen) {
+      setFamilyOpenOverrides(new Map());
+      setExpandedChapters(new Set());
+      setEditingFamilyKey(null);
+      setEditingFamilyDraft('');
+      setDraggedFamily(null);
+      setDragOverFamilyKey(null);
+      return;
+    }
+    const t = window.setTimeout(() => {
+      if (!renameTarget && !deleteTarget && !editingFamilyKeyRef.current) {
         searchInputRef.current?.focus();
       }
     }, 20);
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (renameTarget || deleteTarget) return;
+        if (editingFamilyKeyRef.current) {
+          e.stopPropagation();
+          setEditingFamilyKey(null);
+          setEditingFamilyDraft('');
+          return;
+        }
         setIsOpen(false);
       }
     };
@@ -431,33 +676,6 @@ export function LineHierarchySelector({
     };
   }, [renameTarget, deleteTarget]);
 
-  // Ensure the active line's volume, chapter, and branch ancestors are expanded when opened
-  useEffect(() => {
-    if (!isOpen || !currentLine) return;
-    const anc = collectAncestorKeys(hierarchy, currentLine.id);
-    if (anc.volumeKeys.length > 0) {
-      setCollapsedVolumes((prev) => {
-        const next = new Set(prev);
-        anc.volumeKeys.forEach((k) => next.delete(k));
-        return next;
-      });
-    }
-    if (anc.chapterKeys.length > 0) {
-      setCollapsedChapters((prev) => {
-        const next = new Set(prev);
-        anc.chapterKeys.forEach((k) => next.delete(k));
-        return next;
-      });
-    }
-    if (anc.branchIds.length > 0) {
-      setCollapsedBranches((prev) => {
-        const next = new Set(prev);
-        anc.branchIds.forEach((id) => next.delete(id));
-        return next;
-      });
-    }
-  }, [isOpen, currentLine, hierarchy]);
-
   const toggleSet = (setter: React.Dispatch<React.SetStateAction<Set<string>>>, key: string) => {
     setter((prev) => {
       const next = new Set(prev);
@@ -465,6 +683,85 @@ export function LineHierarchySelector({
       else next.add(key);
       return next;
     });
+  };
+
+  const isFamilyExpanded = (fam: FamilyGroup): boolean => {
+    if (normalizedQuery) return true;
+    return familyOpenOverrides.get(fam.key) === true;
+  };
+
+  const toggleFamily = (fam: FamilyGroup) => {
+    const currentlyExpanded = isFamilyExpanded(fam);
+    setFamilyOpenOverrides((prev) => {
+      const next = new Map(prev);
+      next.set(fam.key, !currentlyExpanded);
+      return next;
+    });
+  };
+
+  const startFamilyRename = (fam: FamilyGroup) => {
+    setEditingFamilyKey(fam.key);
+    setEditingFamilyDraft(fam.label);
+  };
+
+  const cancelFamilyRename = () => {
+    setEditingFamilyKey(null);
+    setEditingFamilyDraft('');
+  };
+
+  const saveFamilyRename = (fam: FamilyGroup) => {
+    const trimmed = editingFamilyDraft.trim();
+    setFamilyPrefs((prev) => {
+      const nextLabels = { ...prev.customLabels };
+      if (!trimmed || trimmed === fam.defaultLabel) {
+        delete nextLabels[fam.key];
+      } else {
+        nextLabels[fam.key] = trimmed;
+      }
+      return { ...prev, customLabels: nextLabels };
+    });
+    setEditingFamilyKey(null);
+    setEditingFamilyDraft('');
+  };
+
+  const moveFamily = (volumeId: string, familyKey: string, direction: 'up' | 'down') => {
+    const vol = hierarchy.find((v) => v.sourceId === volumeId);
+    if (!vol) return;
+    const keys = vol.families.map((f) => f.key);
+    const idx = keys.indexOf(familyKey);
+    if (idx < 0) return;
+    const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+    if (targetIdx < 0 || targetIdx >= keys.length) return;
+    const nextKeys = [...keys];
+    const [moved] = nextKeys.splice(idx, 1);
+    nextKeys.splice(targetIdx, 0, moved);
+    setFamilyPrefs((prev) => ({
+      ...prev,
+      orderByVolume: {
+        ...prev.orderByVolume,
+        [volumeId]: nextKeys,
+      },
+    }));
+  };
+
+  const dropFamilyOnTarget = (volumeId: string, sourceKey: string, targetKey: string) => {
+    if (sourceKey === targetKey) return;
+    const vol = hierarchy.find((v) => v.sourceId === volumeId);
+    if (!vol) return;
+    const keys = vol.families.map((f) => f.key);
+    const fromIdx = keys.indexOf(sourceKey);
+    const toIdx = keys.indexOf(targetKey);
+    if (fromIdx < 0 || toIdx < 0) return;
+    const nextKeys = [...keys];
+    const [moved] = nextKeys.splice(fromIdx, 1);
+    nextKeys.splice(toIdx, 0, moved);
+    setFamilyPrefs((prev) => ({
+      ...prev,
+      orderByVolume: {
+        ...prev.orderByVolume,
+        [volumeId]: nextKeys,
+      },
+    }));
   };
 
   const openRenameForLines = (
@@ -585,7 +882,7 @@ export function LineHierarchySelector({
           </button>
 
           {hasActions && (
-            <div className="flex shrink-0 items-center gap-0.5 pl-0.5 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
+            <div className="flex shrink-0 items-center gap-0.5 pl-0.5 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 max-md:opacity-100">
               {onRenameLines && (
                 <button
                   type="button"
@@ -642,7 +939,7 @@ export function LineHierarchySelector({
   const currentTitle = currentLine ? getLineDisplayLabel(currentLine) : 'Elegir capítulo o línea';
 
   return (
-    <div ref={containerRef} className="space-y-1">
+    <div ref={containerRef} className="space-y-1 max-md:w-full max-md:max-w-full">
       <div className="flex items-center justify-between gap-2">
         <span className="min-w-0 truncate text-[11px] font-medium text-[#8F98AB]">
           Capítulo / línea ({visibleLines.length})
@@ -691,7 +988,7 @@ export function LineHierarchySelector({
 
       {/* Inline Collapsible Hierarchical Tree (bounded height so move table stays visible below) */}
       {isOpen && (
-        <div className="overflow-hidden rounded border border-white/[0.12] bg-[#0F1115] shadow-lg">
+        <div className="overflow-hidden rounded border border-white/[0.12] bg-[#0F1115] shadow-lg max-md:w-full max-md:max-w-full">
           {/* Quick filter input */}
           <div className="flex items-center gap-1.5 border-b border-white/[0.08] bg-[#13161C] px-2 py-1.5">
             <Search className="h-3.5 w-3.5 shrink-0 text-[#6E778A]" aria-hidden="true" />
@@ -718,7 +1015,7 @@ export function LineHierarchySelector({
           <div
             role="tree"
             aria-label="Árbol jerárquico de capítulos y variantes"
-            className="study-scroll max-h-[240px] space-y-1 overflow-y-auto p-1.5"
+            className="study-scroll max-h-[280px] space-y-1 overflow-y-auto p-1.5 max-md:max-h-[55vh] max-md:overflow-x-hidden"
           >
             {filteredHierarchy.length === 0 ? (
               <p className="px-2 py-3 text-center text-[11.5px] text-[#6E778A]">
@@ -755,71 +1052,351 @@ export function LineHierarchySelector({
 
                     {!volCollapsed && (
                       <div className="space-y-0.5 pl-1.5">
-                        {vol.chapters.map((ch) => {
-                          const chCollapsed = !normalizedQuery && collapsedChapters.has(ch.key);
+                        {vol.families.map((fam, famIdx) => {
+                          const famExpanded = isFamilyExpanded(fam);
+                          const isActiveFam = activeFamilyKeySet.has(fam.key);
+                          const isEditingFam = editingFamilyKey === fam.key;
+                          const canReorderFam = !normalizedQuery && vol.families.length > 1;
+                          const isDragOverFam =
+                            dragOverFamilyKey === fam.key &&
+                            draggedFamily?.volumeId === vol.sourceId &&
+                            draggedFamily.familyKey !== fam.key;
                           return (
-                            <div key={ch.key} className="space-y-0.5">
-                              {/* Level 2: Chapter */}
-                              <div className="group flex items-center gap-0.5 rounded-[4px] pr-1 text-[#A9B2C3] transition-colors hover:bg-white/[0.04] hover:text-[#ECEEF2]">
-                                <button
-                                  type="button"
-                                  onClick={() => toggleSet(setCollapsedChapters, ch.key)}
-                                  className="flex min-w-0 flex-1 items-start gap-1 py-1 pl-1.5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#C9A462]/70"
-                                >
-                                  {chCollapsed ? (
-                                    <ChevronRight className="mt-0.5 h-3 w-3 shrink-0 text-[#677084]" aria-hidden="true" />
-                                  ) : (
-                                    <ChevronDown className="mt-0.5 h-3 w-3 shrink-0 text-[#677084]" aria-hidden="true" />
-                                  )}
-                                  <span className="min-w-0 flex-1 break-words text-[11.5px] font-medium leading-snug">
-                                    {ch.chapterLabel}
-                                  </span>
-                                  <span className="mt-0.5 shrink-0 font-mono text-[10px] tabular-nums text-[#5D6678]">
-                                    {ch.totalCount}
-                                  </span>
-                                </button>
-                                {hasActions && (
-                                  <div className="flex shrink-0 items-center gap-0.5 pl-0.5 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
-                                    {onRenameLines && (
-                                      <button
-                                        type="button"
-                                        onClick={(e) => {
+                            <div key={fam.key} className="space-y-0.5">
+                              {/* Level 2: Family / Variant Group */}
+                              <div
+                                draggable={canReorderFam && !isEditingFam}
+                                onDragStart={(e) => {
+                                  if (!canReorderFam || isEditingFam) return;
+                                  setDraggedFamily({ volumeId: vol.sourceId, familyKey: fam.key });
+                                  e.dataTransfer.effectAllowed = 'move';
+                                  e.dataTransfer.setData('text/plain', fam.key);
+                                }}
+                                onDragOver={(e) => {
+                                  if (
+                                    !canReorderFam ||
+                                    !draggedFamily ||
+                                    draggedFamily.volumeId !== vol.sourceId ||
+                                    draggedFamily.familyKey === fam.key
+                                  ) {
+                                    return;
+                                  }
+                                  e.preventDefault();
+                                  e.dataTransfer.dropEffect = 'move';
+                                  if (dragOverFamilyKey !== fam.key) {
+                                    setDragOverFamilyKey(fam.key);
+                                  }
+                                }}
+                                onDragLeave={() => {
+                                  if (dragOverFamilyKey === fam.key) {
+                                    setDragOverFamilyKey(null);
+                                  }
+                                }}
+                                onDrop={(e) => {
+                                  if (
+                                    !canReorderFam ||
+                                    !draggedFamily ||
+                                    draggedFamily.volumeId !== vol.sourceId
+                                  ) {
+                                    return;
+                                  }
+                                  e.preventDefault();
+                                  dropFamilyOnTarget(vol.sourceId, draggedFamily.familyKey, fam.key);
+                                  setDraggedFamily(null);
+                                  setDragOverFamilyKey(null);
+                                }}
+                                onDragEnd={() => {
+                                  setDraggedFamily(null);
+                                  setDragOverFamilyKey(null);
+                                }}
+                                className={`group/fam flex items-center gap-0.5 rounded-[4px] pr-1 transition-colors ${
+                                  isDragOverFam
+                                    ? 'bg-[#C9A462]/[0.12] ring-1 ring-[#C9A462]/60'
+                                    : isActiveFam
+                                      ? 'bg-[#C9A462]/[0.08] text-[#E8D2A7] hover:bg-[#C9A462]/[0.12]'
+                                      : 'text-[#C4CCD9] hover:bg-white/[0.05] hover:text-[#ECEEF2]'
+                                } ${draggedFamily?.familyKey === fam.key ? 'opacity-50' : ''}`}
+                              >
+                                {isEditingFam ? (
+                                  <div className="flex min-w-0 flex-1 items-center gap-1 px-1.5 py-0.5">
+                                    <input
+                                      ref={familyRenameInputRef}
+                                      type="text"
+                                      value={editingFamilyDraft}
+                                      onChange={(e) => setEditingFamilyDraft(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
                                           e.stopPropagation();
-                                          openRenameForLines(
-                                            ch.lines,
-                                            ch.chapterLabel,
-                                            ch.lines.length === 1
-                                          );
-                                        }}
-                                        title="Renombrar o asignar capítulo"
-                                        aria-label={`Renombrar o asignar capítulo ${ch.chapterLabel}`}
-                                        className="rounded p-0.5 text-[#7C8699] transition-colors hover:bg-white/[0.1] hover:text-[#E8C98A] focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#C9A462]/70"
-                                      >
-                                        <Pencil className="h-3 w-3" aria-hidden="true" />
-                                      </button>
-                                    )}
-                                    {onDeleteLines && (
-                                      <button
-                                        type="button"
-                                        onClick={(e) => {
+                                          saveFamilyRename(fam);
+                                        } else if (e.key === 'Escape') {
+                                          e.preventDefault();
                                           e.stopPropagation();
-                                          openDeleteForLines(ch.lines, ch.chapterLabel);
-                                        }}
-                                        title="Eliminar capítulo"
-                                        aria-label={`Eliminar capítulo ${ch.chapterLabel}`}
-                                        className="rounded p-0.5 text-[#7C8699] transition-colors hover:bg-[#D9756C]/15 hover:text-[#F09A92] focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#D9756C]/70"
-                                      >
-                                        <Trash2 className="h-3 w-3" aria-hidden="true" />
-                                      </button>
-                                    )}
+                                          cancelFamilyRename();
+                                        }
+                                      }}
+                                      placeholder={fam.defaultLabel}
+                                      title="Vacío para restaurar el nombre automático"
+                                      aria-label={`Nuevo nombre para el grupo ${fam.defaultLabel}`}
+                                      className="min-w-0 flex-1 rounded-[3px] border border-[#C9A462]/60 bg-[#0F1115] px-1.5 py-0.5 text-[11px] font-medium text-[#ECEEF2] placeholder-[#5D6678] focus:border-[#C9A462] focus:outline-none"
+                                    />
+                                    <button
+                                      type="button"
+                                      onMouseDown={(e) => e.preventDefault()}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        saveFamilyRename(fam);
+                                      }}
+                                      title="Guardar nombre (Enter)"
+                                      aria-label="Guardar nombre del grupo"
+                                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[3px] text-[#C9A462] transition-colors hover:bg-[#C9A462]/15"
+                                    >
+                                      <Check className="h-3 w-3" aria-hidden="true" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onMouseDown={(e) => e.preventDefault()}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        cancelFamilyRename();
+                                      }}
+                                      title="Cancelar (Esc)"
+                                      aria-label="Cancelar edición de nombre"
+                                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[3px] text-[#8F98AB] transition-colors hover:bg-white/[0.08] hover:text-[#ECEEF2]"
+                                    >
+                                      <X className="h-3 w-3" aria-hidden="true" />
+                                    </button>
                                   </div>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleFamily(fam)}
+                                      className="flex min-w-0 flex-1 items-center gap-1 py-1 pl-1.5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#C9A462]/70"
+                                    >
+                                      {famExpanded ? (
+                                        <ChevronDown className="h-3 w-3 shrink-0 text-[#7C8699]" aria-hidden="true" />
+                                      ) : (
+                                        <ChevronRight className="h-3 w-3 shrink-0 text-[#7C8699]" aria-hidden="true" />
+                                      )}
+                                      <span className="min-w-0 flex-1 break-words text-[11px] font-semibold leading-snug">
+                                        {fam.label}
+                                      </span>
+                                      <span className="shrink-0 font-mono text-[9.5px] tabular-nums text-[#677084]">
+                                        {fam.chapterCount} cap.{fam.totalCount !== fam.chapterCount ? ` · ${fam.totalCount}` : ''}
+                                      </span>
+                                    </button>
+                                    <div className="flex shrink-0 items-center gap-0.5 pl-0.5 opacity-100 transition-opacity sm:opacity-0 sm:group-hover/fam:opacity-100 sm:group-focus-within/fam:opacity-100 max-md:opacity-100">
+                                      {canReorderFam && (
+                                        <>
+                                          <button
+                                            type="button"
+                                            disabled={famIdx === 0}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              moveFamily(vol.sourceId, fam.key, 'up');
+                                            }}
+                                            title="Subir grupo"
+                                            aria-label={`Subir grupo ${fam.label}`}
+                                            className="flex h-5 w-5 items-center justify-center rounded-[3px] text-[#7C8699] transition-colors hover:bg-white/[0.08] hover:text-[#ECEEF2] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#C9A462]/70 disabled:pointer-events-none disabled:opacity-30"
+                                          >
+                                            <ArrowUp className="h-2.5 w-2.5" aria-hidden="true" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={famIdx === vol.families.length - 1}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              moveFamily(vol.sourceId, fam.key, 'down');
+                                            }}
+                                            title="Bajar grupo"
+                                            aria-label={`Bajar grupo ${fam.label}`}
+                                            className="flex h-5 w-5 items-center justify-center rounded-[3px] text-[#7C8699] transition-colors hover:bg-white/[0.08] hover:text-[#ECEEF2] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#C9A462]/70 disabled:pointer-events-none disabled:opacity-30"
+                                          >
+                                            <ArrowDown className="h-2.5 w-2.5" aria-hidden="true" />
+                                          </button>
+                                        </>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          startFamilyRename(fam);
+                                        }}
+                                        title={
+                                          fam.label !== fam.defaultLabel
+                                            ? `Renombrar grupo (auto: ${fam.defaultLabel})`
+                                            : 'Renombrar grupo'
+                                        }
+                                        aria-label={`Renombrar grupo ${fam.label}`}
+                                        className="flex h-5 w-5 items-center justify-center rounded-[3px] text-[#7C8699] transition-colors hover:bg-white/[0.08] hover:text-[#ECEEF2] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#C9A462]/70"
+                                      >
+                                        <Pencil className="h-2.5 w-2.5" aria-hidden="true" />
+                                      </button>
+                                    </div>
+                                  </>
                                 )}
                               </div>
 
-                              {/* Level 3+: Indented lines / subvariations */}
-                              {!chCollapsed && (
-                                <div className="space-y-0.5 pl-1">
-                                  {ch.roots.map((rootNode) => renderBranchNode(rootNode, 0))}
+                              {/* Level 3: Chapters inside this family */}
+                              {famExpanded && (
+                                <div className="space-y-0.5 pl-2">
+                                  {fam.chapters.map((ch) => {
+                                    const isSingleEntryChapter =
+                                      ch.lines.length === 1 &&
+                                      ch.totalCount === 1 &&
+                                      ch.roots.length === 1 &&
+                                      ch.roots[0].children.length === 0;
+
+                                    if (isSingleEntryChapter) {
+                                      const singleNode = ch.roots[0];
+                                      const isActiveSingle = currentLine?.id === singleNode.line.id;
+                                      return (
+                                        <div
+                                          key={ch.key}
+                                          className={`group flex items-center gap-0.5 rounded-[4px] pr-1 transition-colors ${
+                                            isActiveSingle
+                                              ? 'bg-[#C9A462]/18 text-[#F8EFE0]'
+                                              : 'text-[#C6CEDC] hover:bg-white/[0.05] hover:text-[#ECEEF2]'
+                                          }`}
+                                        >
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              onSelectLine(singleNode.line);
+                                              setIsOpen(false);
+                                            }}
+                                            className="flex min-w-0 flex-1 items-start gap-1 py-1 pl-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#C9A462]/70"
+                                          >
+                                            <span
+                                              className="mt-0.5 flex h-3 w-3 shrink-0 items-center justify-center"
+                                              aria-hidden="true"
+                                            >
+                                              <span
+                                                className={`h-1 w-1 rounded-full ${
+                                                  isActiveSingle ? 'bg-[#C9A462]' : 'bg-white/[0.2]'
+                                                }`}
+                                              />
+                                            </span>
+                                            <span
+                                              className={`min-w-0 flex-1 break-words text-[11.5px] leading-snug ${
+                                                isActiveSingle ? 'font-semibold text-[#F8EFE0]' : 'font-medium'
+                                              }`}
+                                            >
+                                              {ch.chapterLabel}
+                                            </span>
+                                            <span className="mt-0.5 shrink-0 font-mono text-[10px] tabular-nums text-[#677084]">
+                                              {singleNode.line.stats.totalMoves}
+                                            </span>
+                                          </button>
+                                          {hasActions && (
+                                            <div className="flex shrink-0 items-center gap-0.5 pl-0.5 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 max-md:opacity-100">
+                                              {onRenameLines && (
+                                                <button
+                                                  type="button"
+                                                  onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    openRenameForLines(
+                                                      [singleNode.line],
+                                                      ch.chapterLabel,
+                                                      true
+                                                    );
+                                                  }}
+                                                  title="Renombrar o asignar capítulo"
+                                                  aria-label={`Renombrar o asignar ${ch.chapterLabel}`}
+                                                  className="rounded p-0.5 text-[#7C8699] transition-colors hover:bg-white/[0.1] hover:text-[#E8C98A] focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#C9A462]/70"
+                                                >
+                                                  <Pencil className="h-3 w-3" aria-hidden="true" />
+                                                </button>
+                                              )}
+                                              {onDeleteLines && (
+                                                <button
+                                                  type="button"
+                                                  onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    openDeleteForLines([singleNode.line], ch.chapterLabel);
+                                                  }}
+                                                  title="Eliminar entrada"
+                                                  aria-label={`Eliminar ${ch.chapterLabel}`}
+                                                  className="rounded p-0.5 text-[#7C8699] transition-colors hover:bg-[#D9756C]/15 hover:text-[#F09A92] focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#D9756C]/70"
+                                                >
+                                                  <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                                </button>
+                                              )}
+                                            </div>
+                                          )}
+                                        </div>
+                                      );
+                                    }
+
+                                    const chCollapsed = !normalizedQuery && !expandedChapters.has(ch.key);
+                                    return (
+                                      <div key={ch.key} className="space-y-0.5">
+                                        <div className="group flex items-center gap-0.5 rounded-[4px] pr-1 text-[#A9B2C3] transition-colors hover:bg-white/[0.04] hover:text-[#ECEEF2]">
+                                          <button
+                                            type="button"
+                                            onClick={() => toggleSet(setExpandedChapters, ch.key)}
+                                            className="flex min-w-0 flex-1 items-start gap-1 py-1 pl-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#C9A462]/70"
+                                          >
+                                            {chCollapsed ? (
+                                              <ChevronRight className="mt-0.5 h-3 w-3 shrink-0 text-[#677084]" aria-hidden="true" />
+                                            ) : (
+                                              <ChevronDown className="mt-0.5 h-3 w-3 shrink-0 text-[#677084]" aria-hidden="true" />
+                                            )}
+                                            <span className="min-w-0 flex-1 break-words text-[11.5px] font-medium leading-snug">
+                                              {ch.chapterLabel}
+                                            </span>
+                                            <span className="mt-0.5 shrink-0 font-mono text-[10px] tabular-nums text-[#5D6678]">
+                                              {ch.totalCount}
+                                            </span>
+                                          </button>
+                                          {hasActions && (
+                                            <div className="flex shrink-0 items-center gap-0.5 pl-0.5 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 max-md:opacity-100">
+                                              {onRenameLines && (
+                                                <button
+                                                  type="button"
+                                                  onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    openRenameForLines(
+                                                      ch.lines,
+                                                      ch.chapterLabel,
+                                                      ch.lines.length === 1
+                                                    );
+                                                  }}
+                                                  title="Renombrar o asignar capítulo"
+                                                  aria-label={`Renombrar o asignar capítulo ${ch.chapterLabel}`}
+                                                  className="rounded p-0.5 text-[#7C8699] transition-colors hover:bg-white/[0.1] hover:text-[#E8C98A] focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#C9A462]/70"
+                                                >
+                                                  <Pencil className="h-3 w-3" aria-hidden="true" />
+                                                </button>
+                                              )}
+                                              {onDeleteLines && (
+                                                <button
+                                                  type="button"
+                                                  onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    openDeleteForLines(ch.lines, ch.chapterLabel);
+                                                  }}
+                                                  title="Eliminar capítulo"
+                                                  aria-label={`Eliminar capítulo ${ch.chapterLabel}`}
+                                                  className="rounded p-0.5 text-[#7C8699] transition-colors hover:bg-[#D9756C]/15 hover:text-[#F09A92] focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#D9756C]/70"
+                                                >
+                                                  <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                                </button>
+                                              )}
+                                            </div>
+                                          )}
+                                        </div>
+
+                                        {/* Level 4+: Indented lines / subvariations */}
+                                        {!chCollapsed && (
+                                          <div className="space-y-0.5 pl-1">
+                                            {ch.roots.map((rootNode) => renderBranchNode(rootNode, 0))}
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
                                 </div>
                               )}
                             </div>

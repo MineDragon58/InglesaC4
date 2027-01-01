@@ -14,6 +14,7 @@ import {
   ChevronRight,
   Dumbbell,
   Eye,
+  EyeOff,
   Lightbulb,
   Play,
   RotateCcw,
@@ -21,6 +22,7 @@ import {
   SlidersHorizontal,
   Star,
   Target,
+  X,
   Zap,
 } from 'lucide-react';
 import type {
@@ -132,6 +134,7 @@ const TRAIN_MAX_MOVES_STORAGE_KEY = 'english_opening_train_max_moves_v1';
 const TRAIN_DAILY_CAPS_STORAGE_KEY = 'english_opening_train_daily_caps_v1';
 const TRAIN_DAILY_USAGE_STORAGE_KEY = 'english_opening_train_daily_usage_v1';
 const TRAIN_SM2_SESSION_MODE_KEY = 'english_opening_train_sm2_session_mode_v1';
+const TRAIN_HIDDEN_BRANCHES_STORAGE_KEY = 'english_opening_train_hidden_branches_v1';
 
 const MAX_MOVES_OPTIONS: Array<{ value: number; label: string }> = [
   { value: 10, label: '10 jugadas (20 plies)' },
@@ -224,6 +227,38 @@ function loadSavedSm2SessionMode(): TrainSm2SessionMode {
   return 'full_line';
 }
 
+type HiddenBranchesByChapter = Record<string, string[]>;
+
+function loadHiddenBranches(): HiddenBranchesByChapter {
+  try {
+    const raw = window.localStorage.getItem(TRAIN_HIDDEN_BRANCHES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const result: HiddenBranchesByChapter = {};
+    for (const [chapterKey, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!Array.isArray(value)) continue;
+      const validIds = Array.from(
+        new Set(value.filter((item): item is string => typeof item === 'string' && item.length > 0))
+      );
+      if (validIds.length > 0) {
+        result[chapterKey] = validIds;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function saveHiddenBranches(data: HiddenBranchesByChapter): void {
+  try {
+    window.localStorage.setItem(TRAIN_HIDDEN_BRANCHES_STORAGE_KEY, JSON.stringify(data));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function findNodePathByFenAfter(
   line: ImportedLine,
   targetNormFen: string
@@ -293,8 +328,35 @@ export function buildFullLineBranchForCard(
 
 interface VariationBranch {
   key: string;
+  chapterKey: string;
   line: ImportedLine;
   nodes: VariationNode[];
+}
+
+function buildDeterministicBranchKey(lineId: string, path: VariationNode[]): string {
+  // Deterministic ID based strictly on lineId + exact UCI move sequence (never array indices)
+  return `${lineId}::${path.map((n) => n.uci).join(' ')}`;
+}
+
+function formatBranchCompactPreview(nodes: VariationNode[], maxFullMoves = 6): string {
+  if (nodes.length === 0) return 'Sin jugadas';
+  const maxPlies = Math.min(nodes.length, maxFullMoves * 2);
+  const parts: string[] = [];
+  for (let i = 0; i < maxPlies; i++) {
+    const n = nodes[i];
+    if (n.turn === 'w') {
+      parts.push(`${n.moveNumber}. ${n.san}`);
+    } else if (i === 0) {
+      parts.push(`${n.moveNumber}... ${n.san}`);
+    } else {
+      parts.push(n.san);
+    }
+  }
+  if (nodes.length > maxPlies) {
+    const last = nodes[nodes.length - 1];
+    parts.push(`… ${formatMoveNumberPrefix(last)} (${Math.ceil(nodes.length / 2)} jug.)`);
+  }
+  return parts.join(' ');
 }
 
 function getNextChildren(node: VariationNode): VariationNode[] {
@@ -319,7 +381,7 @@ function getNextChildren(node: VariationNode): VariationNode[] {
  * shallow sibling subvariations (e.g. ...a5) are never starved or truncated
  * behind a single deep mainline subtree.
  */
-function collectVariationBranches(line: ImportedLine): VariationBranch[] {
+function collectVariationBranches(line: ImportedLine, chapterKey: string): VariationBranch[] {
   const branches: VariationBranch[] = [];
   const seenKeys = new Set<string>();
   const queue: Array<{ node: VariationNode; path: VariationNode[] }> = [];
@@ -334,10 +396,10 @@ function collectVariationBranches(line: ImportedLine): VariationBranch[] {
     const nextPath = [...path, node];
     const children = getNextChildren(node);
     if (children.length === 0) {
-      const key = `${line.id}::${node.id}`;
+      const key = buildDeterministicBranchKey(line.id, nextPath);
       if (!seenKeys.has(key)) {
         seenKeys.add(key);
-        branches.push({ key, line, nodes: nextPath });
+        branches.push({ key, chapterKey, line, nodes: nextPath });
       }
     } else {
       for (const child of children) {
@@ -407,6 +469,43 @@ function pickBalancedBranch(
   }
 
   return pool[Math.floor(Math.random() * pool.length)] ?? candidates[0];
+}
+
+/**
+ * Finds the shallowest ply where branches in `pool` diverge (either by different
+ * lineId or different move UCI) so we can identify root branch families reliably
+ * even inside a single chapter sharing the same opening sequence.
+ */
+function findFirstDivergingPly(pool: VariationBranch[]): number {
+  if (pool.length <= 1) return 0;
+  const maxLen = pool.reduce((m, b) => Math.max(m, b.nodes.length), 0);
+  for (let ply = 0; ply < maxLen; ply++) {
+    const distinct = new Set<string>();
+    for (const b of pool) {
+      const node = b.nodes[ply];
+      distinct.add(node ? `${b.line.id}:${node.uci}` : `${b.line.id}:END`);
+      if (distinct.size >= 2) return ply;
+    }
+  }
+  return 0;
+}
+
+function getBranchFamilyKey(branch: VariationBranch, forkPly: number): string {
+  const prefix = branch.nodes
+    .slice(0, forkPly + 1)
+    .map((n) => n.uci)
+    .join(' ');
+  return `${branch.line.id}::${prefix}`;
+}
+
+function recordBranchMoveCounts(
+  branch: VariationBranch,
+  moveCounts: Map<string, number>
+): void {
+  for (const node of branch.nodes) {
+    const moveKey = `${branch.line.id}:${node.parentId ?? 'root'}:${node.uci}`;
+    moveCounts.set(moveKey, (moveCounts.get(moveKey) ?? 0) + 1);
+  }
 }
 
 const PROMOTION_LABELS: Array<{ piece: 'q' | 'r' | 'b' | 'n'; label: string }> = [
@@ -514,7 +613,23 @@ export function TrainView({
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
   const [sm2ManageOpen, setSm2ManageOpen] = useState<boolean>(false);
   const [historySort, setHistorySort] = useState<'recent' | 'worst'>('recent');
+  const [hiddenBranchesByChapter, setHiddenBranchesByChapter] =
+    useState<HiddenBranchesByChapter>(loadHiddenBranches);
+  const [hiddenModalOpen, setHiddenModalOpen] = useState<boolean>(false);
   const trainSessionMode: TrainSm2SessionMode = 'full_line';
+
+  useEffect(() => {
+    saveHiddenBranches(hiddenBranchesByChapter);
+  }, [hiddenBranchesByChapter]);
+
+  useEffect(() => {
+    if (!hiddenModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setHiddenModalOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [hiddenModalOpen]);
 
   useEffect(() => {
     try {
@@ -593,6 +708,7 @@ export function TrainView({
   const seenRandomBranchKeysRef = useRef<Set<string>>(new Set());
   const randomMovePickCountsRef = useRef<Map<string, number>>(new Map());
   const lastRandomBranchKeyRef = useRef<string | null>(null);
+  const lastRandomBranchRef = useRef<VariationBranch | null>(null);
   const activeRandomBranchRef = useRef<VariationBranch | null>(null);
   const randomDeckRef = useRef<VariationBranch[]>([]);
   const randomDeckCursorRef = useRef<number>(0);
@@ -791,13 +907,78 @@ export function TrainView({
   const isSingleLineSelected = selectedLineIds.size === 1;
   const isRandomModeSelected = !isSingleLineSelected;
 
-  const availableBranches = useMemo(() => {
+  const allPoolBranches = useMemo(() => {
     const out: VariationBranch[] = [];
     for (const entry of activePoolLines) {
-      out.push(...collectVariationBranches(entry.line));
+      out.push(...collectVariationBranches(entry.line, entry.chapterKey));
     }
     return out;
   }, [activePoolLines]);
+
+  const hiddenEntriesForScope = useMemo(() => {
+    const hiddenSetByChapter = new Map<string, Set<string>>();
+    for (const [chKey, ids] of Object.entries(hiddenBranchesByChapter)) {
+      if (ids.length > 0) hiddenSetByChapter.set(chKey, new Set(ids));
+    }
+    if (hiddenSetByChapter.size === 0) return [];
+
+    const scopeChapters =
+      selectedChapterKey !== 'all'
+        ? new Set([selectedChapterKey])
+        : new Set(availableChapters.map((ch) => ch.key));
+
+    const branchMetaByKey = new Map<string, { branch: VariationBranch; chapterLabel: string }>();
+    for (const entry of searchIndex.lines) {
+      if (!scopeChapters.has(entry.chapterKey)) continue;
+      const hiddenForCh = hiddenSetByChapter.get(entry.chapterKey);
+      if (!hiddenForCh || hiddenForCh.size === 0) continue;
+      for (const b of collectVariationBranches(entry.line, entry.chapterKey)) {
+        if (hiddenForCh.has(b.key)) {
+          branchMetaByKey.set(b.key, { branch: b, chapterLabel: entry.chapterLabel });
+        }
+      }
+    }
+
+    const items: Array<{
+      key: string;
+      chapterKey: string;
+      chapterLabel: string;
+      title: string;
+      preview: string;
+    }> = [];
+    for (const chKey of scopeChapters) {
+      const ids = hiddenBranchesByChapter[chKey];
+      if (!ids || ids.length === 0) continue;
+      for (const id of ids) {
+        const meta = branchMetaByKey.get(id);
+        const chapterLabel =
+          meta?.chapterLabel ||
+          availableChapters.find((ch) => ch.key === chKey)?.label ||
+          'Capítulo';
+        items.push({
+          key: id,
+          chapterKey: chKey,
+          chapterLabel,
+          title: meta ? meta.branch.line.title : 'Variante guardada',
+          preview: meta
+            ? formatBranchCompactPreview(meta.branch.nodes)
+            : id.includes('::')
+              ? id.split('::')[1]
+              : id,
+        });
+      }
+    }
+    return items;
+  }, [hiddenBranchesByChapter, selectedChapterKey, availableChapters, searchIndex.lines]);
+
+  const hiddenCountForScope = hiddenEntriesForScope.length;
+
+  const availableBranches = useMemo(() => {
+    return allPoolBranches.filter((b) => {
+      const hiddenIds = hiddenBranchesByChapter[b.chapterKey];
+      return !hiddenIds || !hiddenIds.includes(b.key);
+    });
+  }, [allPoolBranches, hiddenBranchesByChapter]);
 
   const selectedIdsSignature = useMemo(
     () => Array.from(selectedLineIds).sort().join(','),
@@ -805,9 +986,8 @@ export function TrainView({
   );
 
   const poolFilterKey = useMemo(
-    () =>
-      `${selectedVolumeId}::${selectedChapterKey}::${selectedIdsSignature}::${availableBranches.length}`,
-    [selectedVolumeId, selectedChapterKey, selectedIdsSignature, availableBranches.length]
+    () => `${selectedVolumeId}::${selectedChapterKey}::${selectedIdsSignature}`,
+    [selectedVolumeId, selectedChapterKey, selectedIdsSignature]
   );
 
   // Reset seen random branches, Fisher-Yates deck, and fork counters when scope changes
@@ -815,10 +995,22 @@ export function TrainView({
     seenRandomBranchKeysRef.current.clear();
     randomMovePickCountsRef.current.clear();
     lastRandomBranchKeyRef.current = null;
+    lastRandomBranchRef.current = null;
     randomDeckRef.current = [];
     randomDeckCursorRef.current = 0;
     setRandomProgress({ done: 0, total: availableBranches.length });
-  }, [poolFilterKey, availableBranches.length]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [poolFilterKey]);
+
+  // Keep random progress total synced live when variants are hidden or reactivated
+  useEffect(() => {
+    const validSet = new Set(availableBranches.map((b) => b.key));
+    let validDone = 0;
+    for (const k of seenRandomBranchKeysRef.current) {
+      if (validSet.has(k)) validDone++;
+    }
+    setRandomProgress({ done: validDone, total: availableBranches.length });
+  }, [availableBranches]);
 
   const chosenLineEntry = useMemo(() => {
     if (!isSingleLineSelected) return null;
@@ -1069,38 +1261,144 @@ export function TrainView({
     [startSession, trainSessionMode]
   );
 
-  const startRandomSession = useCallback(
-    (side: 'w' | 'b') => {
-      if (availableBranches.length === 0) return;
-      const seen = seenRandomBranchKeysRef.current;
+  const pickNextRandomBranch = useCallback(
+    (pool: VariationBranch[], excludeKey?: string | null): VariationBranch | null => {
+      const effectivePool = excludeKey
+        ? pool.filter((b) => b.key !== excludeKey)
+        : pool;
+      if (effectivePool.length === 0) return null;
 
-      // Refill deck using Fisher-Yates once all branches in the pool have been visited
-      if (
-        randomDeckRef.current.length === 0 ||
-        randomDeckCursorRef.current >= randomDeckRef.current.length
-      ) {
+      const seen = seenRandomBranchKeysRef.current;
+      let unseen = effectivePool.filter((b) => !seen.has(b.key));
+      if (unseen.length === 0) {
         seen.clear();
-        const nextDeck = shuffleFisherYates(availableBranches);
-        if (nextDeck.length > 1 && nextDeck[0].key === lastRandomBranchKeyRef.current) {
-          const swapIdx = 1 + Math.floor(Math.random() * (nextDeck.length - 1));
-          [nextDeck[0], nextDeck[swapIdx]] = [nextDeck[swapIdx], nextDeck[0]];
-        }
-        randomDeckRef.current = nextDeck;
-        randomDeckCursorRef.current = 0;
+        randomMovePickCountsRef.current.clear();
+        unseen = effectivePool.slice();
       }
 
-      const picked = randomDeckRef.current[randomDeckCursorRef.current++];
+      // Avoid repeating the exact same branch or the same root move family consecutively
+      const lastBranch = lastRandomBranchRef.current;
+      let candidatePool = unseen;
+      if (candidatePool.length > 1 && lastRandomBranchKeyRef.current) {
+        const withoutLast = candidatePool.filter((b) => b.key !== lastRandomBranchKeyRef.current);
+        if (withoutLast.length > 0) candidatePool = withoutLast;
+      }
+
+      if (candidatePool.length > 1 && lastBranch) {
+        const referencePool = [lastBranch, ...candidatePool];
+        const forkPly = findFirstDivergingPly(referencePool);
+        const lastFamilyKey = getBranchFamilyKey(lastBranch, forkPly);
+        const differentFamily = candidatePool.filter(
+          (b) => getBranchFamilyKey(b, forkPly) !== lastFamilyKey
+        );
+        if (differentFamily.length > 0) {
+          candidatePool = differentFamily;
+        }
+      }
+
+      const shuffledPool = shuffleFisherYates(candidatePool);
+      const picked = pickBalancedBranch(shuffledPool, randomMovePickCountsRef.current);
+      recordBranchMoveCounts(picked, randomMovePickCountsRef.current);
       seen.add(picked.key);
       lastRandomBranchKeyRef.current = picked.key;
+      lastRandomBranchRef.current = picked;
       activeRandomBranchRef.current = picked;
-      setRandomProgress({ done: seen.size, total: availableBranches.length });
+
+      const validKeys = new Set(effectivePool.map((b) => b.key));
+      let validDone = 0;
+      for (const k of seen) {
+        if (validKeys.has(k)) validDone++;
+      }
+      setRandomProgress({ done: validDone, total: effectivePool.length });
+      return picked;
+    },
+    []
+  );
+
+  const startRandomSession = useCallback(
+    (side: 'w' | 'b', poolOverride?: VariationBranch[], excludeKey?: string | null) => {
+      const targetPool = poolOverride ?? availableBranches;
+      const picked = pickNextRandomBranch(targetPool, excludeKey);
+      if (!picked) {
+        activeRandomBranchRef.current = null;
+        setMode('select');
+        setIsComplete(false);
+        return;
+      }
       startSession(picked.line, side, null, 0, {
         branchNodes: picked.nodes,
         fromRandom: true,
       });
     },
-    [availableBranches, startSession]
+    [availableBranches, pickNextRandomBranch, startSession]
   );
+
+  const handleMarkBranchCompleted = useCallback(() => {
+    const branch = activeRandomBranchRef.current;
+    if (!branch) return;
+
+    const branchKey = branch.key;
+    const chapterKey = branch.chapterKey;
+    const remainingPool = availableBranches.filter((b) => b.key !== branchKey);
+
+    setHiddenBranchesByChapter((prev) => {
+      const existing = prev[chapterKey] ?? [];
+      if (existing.includes(branchKey)) return prev;
+      return {
+        ...prev,
+        [chapterKey]: [...existing, branchKey],
+      };
+    });
+
+    seenRandomBranchKeysRef.current.delete(branchKey);
+    if (remainingPool.length > 0) {
+      startRandomSession(playerSide, remainingPool, branchKey);
+    } else {
+      activeRandomBranchRef.current = null;
+      lastRandomBranchKeyRef.current = null;
+      lastRandomBranchRef.current = null;
+      setMode('select');
+      setIsComplete(false);
+    }
+  }, [availableBranches, playerSide, startRandomSession]);
+
+  const handleReactivateHiddenBranch = useCallback((chapterKey: string, branchKey: string) => {
+    setHiddenBranchesByChapter((prev) => {
+      const existing = prev[chapterKey];
+      if (!existing) return prev;
+      const filtered = existing.filter((id) => id !== branchKey);
+      if (filtered.length === existing.length) return prev;
+      if (filtered.length === 0) {
+        const next = { ...prev };
+        delete next[chapterKey];
+        return next;
+      }
+      return {
+        ...prev,
+        [chapterKey]: filtered,
+      };
+    });
+  }, []);
+
+  const handleReactivateAllHiddenInScope = useCallback(() => {
+    const scopeChapters =
+      selectedChapterKey !== 'all'
+        ? [selectedChapterKey]
+        : availableChapters.map((ch) => ch.key);
+    if (scopeChapters.length === 0) return;
+    setHiddenBranchesByChapter((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const chKey of scopeChapters) {
+        if (next[chKey] && next[chKey].length > 0) {
+          delete next[chKey];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setHiddenModalOpen(false);
+  }, [selectedChapterKey, availableChapters]);
 
   const startSm2Queue = useCallback(
     (cards: Sm2PositionCardItem[], shortCap: number | null) => {
@@ -2422,6 +2720,26 @@ export function TrainView({
               </div>
             )}
 
+            {practiceMode === 'normal' &&
+              isRandomModeSelected &&
+              availableBranches.length === 0 &&
+              allPoolBranches.length > 0 &&
+              hiddenCountForScope > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-4 text-[12px] text-[#9BA3B4]">
+                  <span className="inline-flex items-center gap-2">
+                    <EyeOff className="h-3.5 w-3.5 text-[#C9A462]" aria-hidden="true" />
+                    Todas las variantes de este capítulo están marcadas como completadas ({hiddenCountForScope}).
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setHiddenModalOpen(true)}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-[#C9A462]/45 bg-[#C9A462]/12 px-3 py-1.5 text-[12px] font-medium text-[#F4EBD7] transition-colors hover:bg-[#C9A462]/20"
+                  >
+                    Ver / Reactivar
+                  </button>
+                </div>
+              )}
+
             {practiceMode === 'normal' && !isRandomModeSelected && chosenLineEntry && (
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-4">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-[#9BA3B4]">
@@ -2599,12 +2917,24 @@ export function TrainView({
               </div>
 
               <div>
-                <label
-                  htmlFor="train-chapter"
-                  className="mb-1 block text-[11.5px] text-[#8F98AB]"
-                >
-                  Capítulo
-                </label>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="train-chapter"
+                    className="block text-[11.5px] text-[#8F98AB]"
+                  >
+                    Capítulo
+                  </label>
+                  {hiddenCountForScope > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setHiddenModalOpen(true)}
+                      className="inline-flex items-center gap-1 rounded border border-white/[0.12] bg-[#161920] px-1.5 py-0.5 text-[10.5px] font-medium text-[#C8D0DF] transition-colors hover:border-[#C9A462]/50 hover:text-[#F4EBD7]"
+                    >
+                      <EyeOff className="h-3 w-3 text-[#C9A462]" aria-hidden="true" />
+                      <span>Ocultas ({hiddenCountForScope})</span>
+                    </button>
+                  )}
+                </div>
                 <select
                   id="train-chapter"
                   value={selectedChapterKey}
@@ -3610,6 +3940,101 @@ export function TrainView({
             );
           })()}
         </div>
+
+        {hiddenModalOpen && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]"
+            onClick={() => setHiddenModalOpen(false)}
+          >
+            <div
+              className="flex max-h-[80vh] w-full max-w-lg flex-col overflow-hidden rounded-lg border border-white/[0.12] bg-[#15181E] shadow-[0_28px_70px_-20px_rgba(0,0,0,0.95)]"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-3 border-b border-white/[0.08] px-4 py-3">
+                <div className="min-w-0">
+                  <h3 className="truncate text-[13.5px] font-semibold text-[#ECEEF2]">
+                    Variantes ocultas ({hiddenCountForScope})
+                  </h3>
+                  <p className="truncate text-[11.5px] text-[#8F98AB]">
+                    {selectedChapterKey !== 'all'
+                      ? availableChapters.find((ch) => ch.key === selectedChapterKey)?.label ||
+                        'Capítulo seleccionado'
+                      : 'Capítulos visibles del volumen'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setHiddenModalOpen(false)}
+                  aria-label="Cerrar"
+                  className="rounded p-1 text-[#8F98AB] transition-colors hover:bg-white/[0.08] hover:text-[#ECEEF2]"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+
+              <div className="min-h-0 flex-1 overflow-y-auto px-4 py-2">
+                {hiddenEntriesForScope.length === 0 ? (
+                  <p className="py-6 text-center text-[12.5px] text-[#8F98AB]">
+                    No hay variantes ocultas en este ámbito.
+                  </p>
+                ) : (
+                  <ul className="divide-y divide-white/[0.06]">
+                    {hiddenEntriesForScope.map((item) => (
+                      <li
+                        key={`${item.chapterKey}::${item.key}`}
+                        className="flex items-center justify-between gap-3 py-2.5"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-[12.5px] font-medium text-[#ECEEF2]">
+                            {item.title}
+                          </p>
+                          <p className="truncate font-mono text-[11px] text-[#9BA3B4]">
+                            {item.preview}
+                          </p>
+                          {selectedChapterKey === 'all' && (
+                            <p className="truncate text-[10.5px] text-[#6E7789]">
+                              {item.chapterLabel}
+                            </p>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleReactivateHiddenBranch(item.chapterKey, item.key);
+                            if (hiddenEntriesForScope.length <= 1) {
+                              setHiddenModalOpen(false);
+                            }
+                          }}
+                          className="shrink-0 rounded border border-[#C9A462]/40 bg-[#C9A462]/10 px-2.5 py-1 text-[11.5px] font-medium text-[#E8D2A7] transition-colors hover:border-[#C9A462]/70 hover:bg-[#C9A462]/20 hover:text-[#F4EBD7]"
+                        >
+                          Reactivar
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between gap-2 border-t border-white/[0.08] px-4 py-3">
+                <button
+                  type="button"
+                  disabled={hiddenEntriesForScope.length === 0}
+                  onClick={handleReactivateAllHiddenInScope}
+                  className="rounded border border-[#5FB88A]/40 bg-[#5FB88A]/10 px-3 py-1.5 text-[12px] font-medium text-[#A9DFC1] transition-colors hover:border-[#5FB88A]/65 hover:bg-[#5FB88A]/18 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Reactivar todas
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHiddenModalOpen(false)}
+                  className="rounded border border-white/[0.12] bg-[#161920] px-3 py-1.5 text-[12px] text-[#C8D0DF] transition-colors hover:border-white/[0.24] hover:text-[#ECEEF2]"
+                >
+                  Cerrar
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -3627,9 +4052,9 @@ export function TrainView({
   );
 
   return (
-    <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto lg:grid-cols-[minmax(0,1.62fr)_minmax(340px,1fr)] lg:overflow-hidden">
+    <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto max-md:overflow-x-hidden lg:grid-cols-[minmax(0,1.62fr)_minmax(340px,1fr)] lg:overflow-hidden">
       {/* Left: Protagonist Interactive Training Board (no future moves exposed) */}
-      <section className="flex flex-col items-center justify-center gap-3 px-4 py-5 lg:px-8">
+      <section className="flex flex-col items-center justify-center gap-3 px-4 py-5 max-md:w-full max-md:px-2.5 max-md:py-3 lg:px-8">
         <div className="flex w-full max-w-[660px] flex-wrap items-center justify-between gap-2 text-[12.5px]">
           <span className="flex items-center gap-2 text-[#9BA3B4]">
             <span>
@@ -3709,7 +4134,7 @@ export function TrainView({
           </span>
         </div>
 
-        <div className="relative aspect-square w-full max-w-[min(640px,calc(100vh-225px))] overflow-hidden rounded-[6px] border border-white/[0.12] bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)]">
+        <div className="relative aspect-square w-full max-w-[min(640px,calc(100vh-225px))] overflow-hidden rounded-[6px] border border-white/[0.12] bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)] max-md:max-w-full">
           <Chessboard
             options={{
               id: 'train-chessboard',
@@ -3854,7 +4279,7 @@ export function TrainView({
       </section>
 
       {/* Right: Breadcrumbs, Mastery/Favorite, Counters, Feedback, Hints & Completion Summary */}
-      <aside className="study-scroll flex min-h-0 flex-col border-l border-white/[0.08] bg-[#15181E] lg:overflow-y-auto">
+      <aside className="study-scroll flex min-h-0 flex-col border-l border-white/[0.08] bg-[#15181E] max-md:w-full max-md:border-l-0 max-md:border-t max-md:border-white/[0.08] lg:overflow-y-auto">
         <div className="space-y-3 border-b border-white/[0.08] bg-[#13161C] px-5 py-3.5">
           <nav
             aria-label="Ubicación de la variante"
@@ -4143,6 +4568,16 @@ export function TrainView({
                     Siguiente variante aleatoria
                   </button>
                 )}
+                {isRandomSession && activeRandomBranchRef.current && (
+                  <button
+                    type="button"
+                    onClick={handleMarkBranchCompleted}
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-[#5FB88A]/35 bg-[#5FB88A]/[0.08] px-3 py-1.5 text-[12px] font-medium text-[#A9DFC1] transition-colors hover:border-[#5FB88A]/60 hover:bg-[#5FB88A]/15"
+                  >
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                    Completada (ocultar de la cola)
+                  </button>
+                )}
                 <div className="flex flex-col gap-2 sm:flex-row">
                   <button
                     type="button"
@@ -4289,6 +4724,16 @@ export function TrainView({
                   >
                     <Shuffle className="h-3.5 w-3.5" aria-hidden="true" />
                     Otra aleatoria
+                  </button>
+                )}
+                {isRandomSession && activeRandomBranchRef.current && (
+                  <button
+                    type="button"
+                    onClick={handleMarkBranchCompleted}
+                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md border border-[#5FB88A]/30 bg-[#5FB88A]/[0.07] px-3 py-1.5 text-[12px] font-medium text-[#A9DFC1] transition-colors hover:border-[#5FB88A]/55 hover:bg-[#5FB88A]/14"
+                  >
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                    Completada
                   </button>
                 )}
                 <button

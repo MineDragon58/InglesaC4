@@ -38,10 +38,12 @@ Reglas:
 - Lee columna izquierda de arriba abajo y luego columna derecha.
 - Ignora diagramas, coordenadas y números de página en márgenes.
 - Conserva etiquetas (A1, A12, B...) y comentarios literales entre {...} (sustituye llaves internas por paréntesis).
-- Variantes RAV (...): colócalas SIEMPRE después de la jugada principal del mismo turno y color. Si se mencionan solo en prosa, déjalas dentro de {...}. Nunca uses paréntesis vacíos (). Ejemplo: 12. d4 exd4 (12... Nbd7 13. Be2) 13. cxd4
+- Variantes RAV (...): colócalas SIEMPRE inmediatamente después de la jugada de la línea principal que sustituyen (una variante de negras tras la jugada de negras correspondiente, y una de blancas tras la de blancas correspondiente), sin desplazarlas al movimiento anterior o posterior. Respeta esta regla también en variantes anidadas y comprueba que números de jugada y colores correspondan a la posición real. Si se mencionan solo en prosa, déjalas dentro de {...}. Nunca uses paréntesis vacíos (). Ejemplo: 12. d4 exd4 (12... Nbd7 13. Be2) 13. cxd4
+- Conservación de la línea principal: tras cerrar cada variante RAV, retoma EXACTAMENTE donde se interrumpió la línea principal. No omitas jugadas principales posteriores a una variante ni mezcles movimientos de la variante en la línea principal o viceversa. Comprueba visualmente la secuencia completa antes de devolver el PGN y no inventes movimientos para completar secuencias ilegibles.
+- Desambiguación SAN: cuando dos o más piezas del mismo tipo puedan llegar legalmente a la misma casilla, usa SIEMPRE la desambiguación necesaria por columna, fila o ambas (ej. R1b3, R4b3, N3e4, Nde4). Nunca la omitas si hace falta ni añadas desambiguaciones innecesarias.
 - Partidas ilustrativas o fragmentos desde otra posición: enciérralos completos dentro de {...}.
-- Si una nueva sección (A2, A3, B, C...) reinicia desde 1. c4, cierra la anterior con "*" y abre nueva partida con [Event "..."] y [Result "*"] en líneas separadas.
-- Símbolos !, ?, !?, ?!, !!, ?? pegados a la jugada; +=, ±, =+, ∓, +-, -+, =, ∞ y N como glifos o dentro de {...}.
+- Continuidad entre páginas y secciones: el cambio de página NUNCA significa por sí mismo que empiece una nueva partida o sección. Si la página continúa con una jugada superior a 1 (ej. 25. g4!), sigue la misma partida sin insertar "*" ni abrir un nuevo [Event "..."]. Conserva variantes que comiencen en una página y continúen en la siguiente. Solo cierra con "*" y abre nueva partida con [Event "..."] y [Result "*"] en líneas separadas cuando el contenido del libro indique explícitamente un nuevo comienzo (una línea que empieza en 1. o un nuevo apartado como A), B), A1), B2), etc.).
+- Símbolos y puntuación SAN: !, ?, !?, ?!, !!, ?? pegados a la jugada; +=, ±, =+, ∓, +-, -+, =, ∞ y N como glifos o dentro de {...}. Conserva los signos originales de anotación cuando sean legibles, pero NUNCA incorpores puntos finales de frase a los tokens SAN ni a los símbolos de evaluación (correcto: 19. Qb2±; incorrecto: 19. Qb2±.).
 - Si una jugada es ilegible, escribe exactamente [?].
 - Fidelidad literal al libro: no corrijas, completes ni deduzcas jugadas que no se puedan leer.
 - Salida OBLIGATORIA: solo PGN plano limpio, sin backticks (\`\`\`), sin Markdown, sin JSON y sin texto fuera de {...}.`;
@@ -51,8 +53,54 @@ const VISION_EVENT_HEADER_START_REGEX = /^\[\s*Event\s+"/i;
 const VISION_CHATTER_PREFIX_REGEX =
   /^(?:here(?:'s| is)|sure[,!:]?|sorry[,!:]?|wait\b[,!.:]?|note:|actually[,!:]?|correction:|oops[,!:]?|i(?:'ve| have| made| noticed)|let me|my bad|apologies[,!:]?|my apologies|of course[,!:]?|okay[,!:]?|ok[,!:]?|alright[,!:]?|got it[,!:]?|thanks[,!:]?|thank you|please note|important:|warning:|reminder:|aqu[íi] tienes|nota:|correcci[óo]n:|perd[óo]n[,!:]?|espera\b[,!.:]?|observaci[óo]n:|listo[,!:]?|disculpa[,!:]?|he corregido|lo siento[,!:]?|ups[,!:]?)/i;
 
-function findFirstResultOutsideComments(line: string): { endIndex: number; remainder: string } | null {
+export interface RemovedLineRecord {
+  lineNumber: number;
+  text: string;
+  reason:
+    | 'markdown_fence'
+    | 'chatter_prefix'
+    | 'pre_event_intro'
+    | 'trailing_after_result'
+    | 'dropped_header_after_result';
+}
+
+export interface SanitizationAudit {
+  modified: boolean;
+  removedLinesCount: number;
+  removedLines: RemovedLineRecord[];
+  truncated: boolean;
+}
+
+const MAX_AUDIT_REMOVED_LINES = 200;
+
+function updateScanState(
+  text: string,
+  state: { inBraceComment: boolean; parenDepth: number }
+): void {
+  if (!state.inBraceComment && text.startsWith('%')) return;
+  for (let c = 0; c < text.length; c++) {
+    const ch = text[c];
+    if (state.inBraceComment) {
+      if (ch === '}') state.inBraceComment = false;
+      continue;
+    }
+    if (ch === ';') break;
+    if (ch === '{') {
+      state.inBraceComment = true;
+    } else if (ch === '(') {
+      state.parenDepth++;
+    } else if (ch === ')') {
+      if (state.parenDepth > 0) state.parenDepth--;
+    }
+  }
+}
+
+function findFirstResultOutsideComments(
+  line: string,
+  initialParenDepth = 0
+): { endIndex: number; remainder: string } | null {
   let inBrace = false;
+  let parenDepth = initialParenDepth;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     if (inBrace) {
@@ -64,6 +112,15 @@ function findFirstResultOutsideComments(line: string): { endIndex: number; remai
       inBrace = true;
       continue;
     }
+    if (ch === '(') {
+      parenDepth++;
+      continue;
+    }
+    if (ch === ')') {
+      if (parenDepth > 0) parenDepth--;
+      continue;
+    }
+    if (parenDepth > 0) continue;
     const prevOk = i === 0 || /\s/.test(line[i - 1]);
     if (!prevOk) continue;
     const slice = line.slice(i);
@@ -77,9 +134,12 @@ function findFirstResultOutsideComments(line: string): { endIndex: number; remai
 }
 
 const VISION_PGN_CONTINUATION_REGEX =
-  /^(?:\{|;|\(|\d+\.+(?:\s|$|[A-Za-z♔♕♖♗♘♚♛♜♝♞O0]))/;
+  /^(?:\{|;|\(|\)|\.\.\.|\d+\.+(?:\s|$|[A-Za-z♔♕♖♗♘♚♛♜♝♞O0]))/;
 
-export function stripMarkdownFences(raw: string): string {
+export function stripMarkdownFencesWithAudit(raw: string): {
+  cleaned: string;
+  audit: SanitizationAudit;
+} {
   const rawLines = raw
     .replace(/^\uFEFF/, '')
     .replace(/\r\n/g, '\n')
@@ -87,37 +147,47 @@ export function stripMarkdownFences(raw: string): string {
     .split('\n');
 
   const hasEventHeader = rawLines.some((l) => VISION_EVENT_HEADER_START_REGEX.test(l.trim()));
-  const queue = [...rawLines];
+  const queue: Array<{ text: string; lineNumber: number }> = rawLines.map((text, idx) => ({
+    text,
+    lineNumber: idx + 1,
+  }));
   const cleaned: string[] = [];
-  let inBraceComment = false;
-  let seenHeader = false;
-  let awaitingNextEventAfterResult = false;
+  const removedLines: RemovedLineRecord[] = [];
+  let removedLinesCount = 0;
+  let truncated = false;
 
-  const updateBraceState = (line: string) => {
-    if (!inBraceComment && line.startsWith('%')) return;
-    for (let c = 0; c < line.length; c++) {
-      const ch = line[c];
-      if (inBraceComment) {
-        if (ch === '}') inBraceComment = false;
-      } else {
-        if (ch === ';') break;
-        if (ch === '{') inBraceComment = true;
-      }
+  const recordRemoval = (
+    lineNumber: number,
+    text: string,
+    reason: RemovedLineRecord['reason']
+  ) => {
+    removedLinesCount++;
+    if (removedLines.length < MAX_AUDIT_REMOVED_LINES) {
+      removedLines.push({ lineNumber, text, reason });
+    } else {
+      truncated = true;
     }
   };
 
+  const scanState = { inBraceComment: false, parenDepth: 0 };
+  let seenHeader = false;
+  let awaitingNextEventAfterResult = false;
+  let sawCommentSinceResultHeader = false;
+
   while (queue.length > 0) {
-    const line = queue.shift()!;
+    const entry = queue.shift()!;
+    const line = entry.text;
     const trimmed = line.trim();
 
-    if (inBraceComment) {
+    if (scanState.inBraceComment) {
       cleaned.push(line);
-      updateBraceState(line);
+      updateScanState(line, scanState);
       continue;
     }
 
-    // Always strip markdown code fence lines outside comments
-    if (trimmed.includes('```')) {
+    // Always strip markdown code fence lines outside comments (and outside nested RAVs)
+    if (trimmed.includes('```') && scanState.parenDepth === 0) {
+      recordRemoval(entry.lineNumber, line, 'markdown_fence');
       continue;
     }
 
@@ -128,28 +198,38 @@ export function stripMarkdownFences(raw: string): string {
       continue;
     }
 
-    // Recover inline [Event "..."] preceded by conversational text
+    // Recover inline [Event "..."] preceded by conversational text while recording removed prefix
     const inlineEventIdx = trimmed.search(/\[\s*Event\s+"/i);
     if (inlineEventIdx > 0 && VISION_CHATTER_PREFIX_REGEX.test(trimmed)) {
-      queue.unshift(trimmed.slice(inlineEventIdx));
+      recordRemoval(entry.lineNumber, trimmed.slice(0, inlineEventIdx).trim(), 'chatter_prefix');
+      queue.unshift({ text: trimmed.slice(inlineEventIdx), lineNumber: entry.lineNumber });
       continue;
     }
 
-    const isHeader = VISION_HEADER_LINE_REGEX.test(trimmed);
+    const isHeader = scanState.parenDepth === 0 && VISION_HEADER_LINE_REGEX.test(trimmed);
     const isCommentStart =
       trimmed.startsWith('{') || trimmed.startsWith(';') || trimmed.startsWith('%');
 
     if (isHeader) {
-      if (VISION_EVENT_HEADER_START_REGEX.test(trimmed) || !awaitingNextEventAfterResult) {
+      if (
+        VISION_EVENT_HEADER_START_REGEX.test(trimmed) ||
+        !awaitingNextEventAfterResult ||
+        sawCommentSinceResultHeader
+      ) {
         seenHeader = true;
         awaitingNextEventAfterResult = false;
+        sawCommentSinceResultHeader = false;
         cleaned.push(line);
+      } else {
+        // Record split/orphan header after a closing result rather than silently discarding
+        recordRemoval(entry.lineNumber, line, 'dropped_header_after_result');
       }
       continue;
     }
 
-    // Drop stray intro text before the first [Event ...] header if present
+    // Drop stray intro text before the first [Event ...] header if present (logged in audit)
     if (hasEventHeader && !seenHeader && !isCommentStart) {
+      recordRemoval(entry.lineNumber, line, 'pre_event_intro');
       continue;
     }
 
@@ -157,40 +237,63 @@ export function stripMarkdownFences(raw: string): string {
     // (comments, RAV variations, or numbered moves from an unbraced illustrative game)
     if (awaitingNextEventAfterResult) {
       if (!VISION_CHATTER_PREFIX_REGEX.test(trimmed) && VISION_PGN_CONTINUATION_REGEX.test(trimmed)) {
+        if (isCommentStart) {
+          sawCommentSinceResultHeader = true;
+        }
         awaitingNextEventAfterResult = false;
       } else {
+        recordRemoval(entry.lineNumber, line, 'trailing_after_result');
         continue;
       }
     }
 
-    // Drop conversational leaks outside {...} comments (even if they cite move numbers)
-    if (!isCommentStart && VISION_CHATTER_PREFIX_REGEX.test(trimmed)) {
+    // Drop conversational leaks outside {...} comments and outside (...) variations
+    if (!isCommentStart && scanState.parenDepth === 0 && VISION_CHATTER_PREFIX_REGEX.test(trimmed)) {
+      recordRemoval(entry.lineNumber, line, 'chatter_prefix');
       continue;
     }
 
-    // Cut invalid trailing chatter after *, 1-0, 0-1, or 1/2-1/2 while re-queueing valid PGN remainders
-    const resultHit = findFirstResultOutsideComments(line);
+    // Cut invalid trailing chatter after *, 1-0, 0-1, or 1/2-1/2 (strictly outside comments & RAVs)
+    // while re-queueing valid PGN remainders and recording any dropped chatter.
+    const resultHit = findFirstResultOutsideComments(line, scanState.parenDepth);
     if (resultHit) {
       const beforeAndResult = line.slice(0, resultHit.endIndex).trimEnd();
       cleaned.push(beforeAndResult);
-      updateBraceState(beforeAndResult);
+      updateScanState(beforeAndResult, scanState);
       awaitingNextEventAfterResult = true;
-      if (
-        resultHit.remainder &&
-        !VISION_CHATTER_PREFIX_REGEX.test(resultHit.remainder) &&
-        (VISION_EVENT_HEADER_START_REGEX.test(resultHit.remainder) ||
-          VISION_PGN_CONTINUATION_REGEX.test(resultHit.remainder))
-      ) {
-        queue.unshift(resultHit.remainder);
+      sawCommentSinceResultHeader = false;
+      if (resultHit.remainder) {
+        if (
+          !VISION_CHATTER_PREFIX_REGEX.test(resultHit.remainder) &&
+          (VISION_EVENT_HEADER_START_REGEX.test(resultHit.remainder) ||
+            VISION_PGN_CONTINUATION_REGEX.test(resultHit.remainder))
+        ) {
+          queue.unshift({ text: resultHit.remainder, lineNumber: entry.lineNumber });
+        } else {
+          recordRemoval(entry.lineNumber, resultHit.remainder, 'trailing_after_result');
+        }
       }
       continue;
     }
 
     cleaned.push(line);
-    updateBraceState(line);
+    updateScanState(line, scanState);
   }
 
-  return cleaned.join('\n').trim();
+  const finalCleaned = cleaned.join('\n').trim();
+  return {
+    cleaned: finalCleaned,
+    audit: {
+      modified: removedLinesCount > 0 || finalCleaned !== raw.trim(),
+      removedLinesCount,
+      removedLines,
+      truncated,
+    },
+  };
+}
+
+export function stripMarkdownFences(raw: string): string {
+  return stripMarkdownFencesWithAudit(raw).cleaned;
 }
 
 function getGeminiClient(): GoogleGenAI | null {
@@ -361,12 +464,27 @@ function validateVisionPageItem(
   };
 }
 
+interface VisionAttemptRecord {
+  attempt: number;
+  status: 'ok' | 'retry' | 'failed';
+  httpStatus?: number;
+  delayMs?: number;
+  reason?: string;
+}
+
+interface VisionCallResult {
+  pgnText: string;
+  rawPgnText: string;
+  sanitizationAudit: SanitizationAudit;
+  attempts: VisionAttemptRecord[];
+}
+
 async function callGeminiVisionWithRetry(
   ai: GoogleGenAI,
   pages: VisionPagePayload[],
   bookTitle?: string,
   chapterTitle?: string
-): Promise<string> {
+): Promise<VisionCallResult> {
   const pageNumbers = pages.map((p) => p.pageNumber);
   const pageDesc =
     pages.length === 1
@@ -407,6 +525,7 @@ async function callGeminiVisionWithRetry(
   });
 
   const maxRetries = RETRY_DELAYS_MS.length;
+  const attempts: VisionAttemptRecord[] = [];
   let lastError: unknown;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -426,12 +545,19 @@ async function callGeminiVisionWithRetry(
         `[Vision] Llamada API (lote ${pageNumbers.join(',')}): ${apiMs} ms`
       );
 
+      const rawPgnText = interaction.output_text ?? '';
       const tCleanStart = Date.now();
-      const output = stripMarkdownFences(interaction.output_text ?? '');
+      const { cleaned, audit } = stripMarkdownFencesWithAudit(rawPgnText);
       console.info(
-        `[Vision] Limpieza local (lote ${pageNumbers.join(',')}): ${Date.now() - tCleanStart} ms`
+        `[Vision] Limpieza local (lote ${pageNumbers.join(',')}): ${Date.now() - tCleanStart} ms (líneas eliminadas: ${audit.removedLinesCount})`
       );
-      return output;
+      attempts.push({ attempt: attempt + 1, status: 'ok' });
+      return {
+        pgnText: cleaned,
+        rawPgnText,
+        sanitizationAudit: audit,
+        attempts,
+      };
     } catch (err) {
       lastError = err;
       const { status } = extractErrorInfo(err);
@@ -439,6 +565,12 @@ async function callGeminiVisionWithRetry(
       const shortReason = rawMsg.replace(/\s+/g, ' ').slice(0, 140);
 
       if (status === 429 && isDailyQuotaExhausted(err)) {
+        attempts.push({
+          attempt: attempt + 1,
+          status: 'failed',
+          httpStatus: status,
+          reason: shortReason,
+        });
         console.warn(
           `[Vision] Sin reintento en lote [${pageNumbers.join(', ')}]: cuota diaria agotada (HTTP 429). Detalle: ${shortReason}`
         );
@@ -448,12 +580,25 @@ async function callGeminiVisionWithRetry(
       if (attempt < maxRetries && isRetryableStatus(status)) {
         const retryAfterMs = parseRetryAfterMs(err);
         const delayMs = retryAfterMs ?? RETRY_DELAYS_MS[attempt];
+        attempts.push({
+          attempt: attempt + 1,
+          status: 'retry',
+          httpStatus: status,
+          delayMs,
+          reason: shortReason,
+        });
         console.warn(
           `[Vision] Reintento ${attempt + 1}/${maxRetries} en lote [${pageNumbers.join(', ')}] con espera de ${delayMs} ms (motivo: HTTP ${status}${retryAfterMs !== null ? `, Retry-After=${retryAfterMs} ms` : ''} — ${shortReason})`
         );
         await new Promise((resolve) => setTimeout(resolve, delayMs));
         continue;
       }
+      attempts.push({
+        attempt: attempt + 1,
+        status: 'failed',
+        httpStatus: status,
+        reason: shortReason,
+      });
       throw err;
     }
   }
@@ -522,13 +667,18 @@ async function startServer() {
     const tStart = Date.now();
 
     try {
-      const pgnText = await callGeminiVisionWithRetry(ai, validatedPages, bookTitle, chapterTitle);
+      const visionResult = await callGeminiVisionWithRetry(ai, validatedPages, bookTitle, chapterTitle);
       const durationMs = Date.now() - tStart;
-      console.info(`[Vision] Lote (${pageLabel}) procesado con Gemini (${model}) en ${durationMs} ms`);
+      console.info(
+        `[Vision] Lote (${pageLabel}) procesado con Gemini (${model}) en ${durationMs} ms (intentos: ${visionResult.attempts.length}, líneas limpiadas: ${visionResult.sanitizationAudit.removedLinesCount})`
+      );
       res.json({
         pageNumber: validatedPages[0].pageNumber,
         pageNumbers,
-        pgnText,
+        pgnText: visionResult.pgnText,
+        rawPgnText: visionResult.rawPgnText,
+        sanitizationAudit: visionResult.sanitizationAudit,
+        attempts: visionResult.attempts,
         model,
         durationMs,
       });

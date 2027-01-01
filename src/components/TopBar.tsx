@@ -19,12 +19,12 @@ export function TopBar({ activeView, onChangeView }: TopBarProps) {
     activeView === 'library' || activeView === 'sources' || activeView === 'import';
 
   return (
-    <header className="flex h-14 shrink-0 items-center justify-between gap-8 border-b border-white/[0.08] bg-[#12151B] px-5 lg:px-7">
+    <header className="flex h-14 shrink-0 items-center justify-between gap-8 border-b border-white/[0.08] bg-[#12151B] px-5 max-md:max-w-full max-md:gap-2 max-md:overflow-hidden max-md:px-3 lg:px-7">
       <button
         type="button"
         onClick={() => onChangeView('home')}
         title="Volver a Tu Repertorio"
-        className="whitespace-nowrap shrink-0 font-serif text-[19px] font-semibold tracking-tight text-[#ECEEF2] transition-opacity hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C9A462]/60"
+        className="whitespace-nowrap shrink-0 font-serif text-[19px] font-semibold tracking-tight text-[#ECEEF2] transition-opacity hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C9A462]/60 max-md:min-w-0 max-md:flex-1 max-md:truncate max-md:text-left max-md:text-[15px]"
       >
         English Opening Database
       </button>

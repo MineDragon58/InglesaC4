@@ -413,7 +413,7 @@ export function StudyBoard({
                         </button>
 
                         {transpoMenuOpen && (
-                          <div className="absolute left-0 top-full z-30 mt-1.5 w-[300px] overflow-hidden rounded-md border border-white/[0.14] bg-[#171B23] shadow-2xl sm:w-[340px]">
+                          <div className="mobile-fit-popover absolute left-0 top-full z-30 mt-1.5 w-[300px] overflow-hidden rounded-md border border-white/[0.14] bg-[#171B23] shadow-2xl max-md:w-[calc(100vw-2rem)] sm:w-[340px]">
                             <div className="border-b border-white/[0.08] px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.06em] text-[#9BA3B4]">
                               Misma posición en otros capítulos/ramas
                             </div>
@@ -497,7 +497,7 @@ export function StudyBoard({
 
         {/* Chessboard Container */}
         <div
-          className={`relative aspect-square w-full overflow-hidden rounded-[6px] border bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)] transition-colors ${
+          className={`relative aspect-square w-full overflow-hidden rounded-[6px] border bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)] transition-colors max-md:max-w-full ${
             isEditMode
               ? 'border-[#C9A462]/55 ring-1 ring-[#C9A462]/25'
               : 'border-white/[0.12]'

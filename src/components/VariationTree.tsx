@@ -524,7 +524,7 @@ export function VariationTree({
                     }}
                     title="Convertir en variante principal"
                     aria-label="Convertir en variante principal"
-                    className="mr-[1px] inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center self-center rounded-[3px] text-[#7C8699] opacity-0 transition-all hover:bg-[#C9A462]/20 hover:text-[#F4EBD7] focus-visible:opacity-100 group-hover/branch:opacity-100"
+                    className="mr-[1px] inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center self-center rounded-[3px] text-[#7C8699] opacity-0 transition-all hover:bg-[#C9A462]/20 hover:text-[#F4EBD7] focus-visible:opacity-100 group-hover/branch:opacity-100 max-md:opacity-100"
                   >
                     <ArrowUp className="h-2.5 w-2.5" aria-hidden="true" />
                   </button>

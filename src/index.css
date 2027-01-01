@@ -65,3 +65,33 @@ body,
     animation-duration: 0.01ms !important;
   }
 }
+
+@media (max-width: 767px) {
+  html,
+  body,
+  #root {
+    width: 100%;
+    max-width: 100%;
+    overflow-x: hidden;
+  }
+
+  /* Evita scroll horizontal en los tabs móviles con desplazamiento propio */
+  .mobile-tabs-scroll {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .mobile-tabs-scroll::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* Evita que los menús emergentes de transposición se salgan en 360px */
+  .mobile-fit-popover {
+    max-width: calc(100vw - 2rem);
+  }
+
+  /* Asegura que las acciones táctiles prevalezcan sobre sm:opacity-0 entre 640px y 767px */
+  .max-md\:opacity-100 {
+    opacity: 1;
+  }
+}
