@@ -136,14 +136,15 @@ const TRAIN_DAILY_USAGE_STORAGE_KEY = 'english_opening_train_daily_usage_v1';
 const TRAIN_SM2_SESSION_MODE_KEY = 'english_opening_train_sm2_session_mode_v1';
 const TRAIN_HIDDEN_BRANCHES_STORAGE_KEY = 'english_opening_train_hidden_branches_v1';
 
-const MAX_MOVES_OPTIONS: Array<{ value: number; label: string }> = [
-  { value: 10, label: '10 jugadas (20 plies)' },
-  { value: 12, label: '12 jugadas (24 plies)' },
-  { value: 15, label: '15 jugadas (30 plies) · por defecto' },
-  { value: 20, label: '20 jugadas (40 plies)' },
-  { value: 25, label: '25 jugadas (50 plies)' },
-  { value: 0, label: 'Sin límite de profundidad' },
+const MAX_MOVES_OPTIONS: Array<{ value: number; shortLabel: string; label: string }> = [
+  { value: 8, shortLabel: '8', label: '8 jugadas (16 plies)' },
+  { value: 10, shortLabel: '10', label: '10 jugadas (20 plies)' },
+  { value: 12, shortLabel: '12', label: '12 jugadas (24 plies)' },
+  { value: 15, shortLabel: '15', label: '15 jugadas (30 plies)' },
+  { value: 0, shortLabel: 'Completa', label: 'Completa (sin límite)' },
 ];
+
+const ALLOWED_MAX_TRAINING_MOVES = new Set(MAX_MOVES_OPTIONS.map((opt) => opt.value));
 
 const WAVE_STATE_OPTIONS: Array<{ id: ChapterWaveState; label: string; activeCls: string }> = [
   {
@@ -168,7 +169,7 @@ function loadSavedMaxTrainingMoves(): number {
     const raw = window.localStorage.getItem(TRAIN_MAX_MOVES_STORAGE_KEY);
     if (raw === null) return DEFAULT_MAX_TRAINING_MOVES;
     const parsed = Number.parseInt(raw, 10);
-    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+    if (Number.isFinite(parsed) && ALLOWED_MAX_TRAINING_MOVES.has(parsed)) return parsed;
   } catch {
     // ignore storage errors
   }
@@ -331,11 +332,61 @@ interface VariationBranch {
   chapterKey: string;
   line: ImportedLine;
   nodes: VariationNode[];
+  sourceKeys?: string[];
+  mergedCount?: number;
 }
 
 function buildDeterministicBranchKey(lineId: string, path: VariationNode[]): string {
   // Deterministic ID based strictly on lineId + exact UCI move sequence (never array indices)
   return `${lineId}::${path.map((n) => n.uci).join(' ')}`;
+}
+
+function clipNodesToMaxPly(
+  nodes: VariationNode[],
+  maxPlies: number | null
+): VariationNode[] {
+  if (maxPlies === null) return nodes;
+  return nodes.filter((n) => getMovePly(n) <= maxPlies);
+}
+
+function buildSanSequenceKey(nodes: VariationNode[]): string {
+  return nodes
+    .map((n) => `${n.moveNumber}${n.turn === 'w' ? '.' : '...'} ${n.san}`)
+    .join(' ');
+}
+
+function buildDepthBranchKey(maxMoves: number, nodes: VariationNode[]): string {
+  const prefix = maxMoves > 0 ? `d${maxMoves}` : 'full';
+  return `${prefix}::${buildSanSequenceKey(nodes)}`;
+}
+
+function deduplicateBranchesByDepth(
+  branches: VariationBranch[],
+  maxMoves: number
+): VariationBranch[] {
+  const maxPlies = maxMoves > 0 ? maxMoves * 2 : null;
+  const byKey = new Map<string, VariationBranch>();
+  for (const branch of branches) {
+    const clippedNodes = clipNodesToMaxPly(branch.nodes, maxPlies);
+    if (clippedNodes.length === 0) continue;
+    const dedupKey = buildDepthBranchKey(maxMoves, clippedNodes);
+    const existing = byKey.get(dedupKey);
+    if (existing) {
+      existing.mergedCount = (existing.mergedCount ?? 1) + 1;
+      if (!existing.sourceKeys) existing.sourceKeys = [];
+      existing.sourceKeys.push(branch.key);
+    } else {
+      byKey.set(dedupKey, {
+        key: dedupKey,
+        chapterKey: branch.chapterKey,
+        line: branch.line,
+        nodes: clippedNodes,
+        sourceKeys: [branch.key],
+        mergedCount: 1,
+      });
+    }
+  }
+  return Array.from(byKey.values());
 }
 
 function formatBranchCompactPreview(nodes: VariationNode[], maxFullMoves = 6): string {
@@ -664,6 +715,7 @@ export function TrainView({
   const [activeStartNodeId, setActiveStartNodeId] = useState<string | null>(null);
   const [activeBranchNodes, setActiveBranchNodes] = useState<VariationNode[] | null>(null);
   const [isRandomSession, setIsRandomSession] = useState<boolean>(false);
+  const [randomRoundFinished, setRandomRoundFinished] = useState<boolean>(false);
   const [randomProgress, setRandomProgress] = useState<{ done: number; total: number }>({
     done: 0,
     total: 0,
@@ -706,6 +758,7 @@ export function TrainView({
   const preCompletionSm2BaseRef = useRef<Sm2Record | null>(null);
   const evaluatedPositionsRef = useRef<Map<string, EvaluatedPositionEntry>>(new Map());
   const seenRandomBranchKeysRef = useRef<Set<string>>(new Set());
+  const randomCompletedKeysRef = useRef<Set<string>>(new Set());
   const randomMovePickCountsRef = useRef<Map<string, number>>(new Map());
   const lastRandomBranchKeyRef = useRef<string | null>(null);
   const lastRandomBranchRef = useRef<VariationBranch | null>(null);
@@ -915,6 +968,11 @@ export function TrainView({
     return out;
   }, [activePoolLines]);
 
+  const dedupedPoolBranches = useMemo(
+    () => deduplicateBranchesByDepth(allPoolBranches, maxTrainingMoves),
+    [allPoolBranches, maxTrainingMoves]
+  );
+
   const hiddenEntriesForScope = useMemo(() => {
     const hiddenSetByChapter = new Map<string, Set<string>>();
     for (const [chKey, ids] of Object.entries(hiddenBranchesByChapter)) {
@@ -932,9 +990,23 @@ export function TrainView({
       if (!scopeChapters.has(entry.chapterKey)) continue;
       const hiddenForCh = hiddenSetByChapter.get(entry.chapterKey);
       if (!hiddenForCh || hiddenForCh.size === 0) continue;
-      for (const b of collectVariationBranches(entry.line, entry.chapterKey)) {
+      const rawBranches = collectVariationBranches(entry.line, entry.chapterKey);
+      for (const b of rawBranches) {
         if (hiddenForCh.has(b.key)) {
           branchMetaByKey.set(b.key, { branch: b, chapterLabel: entry.chapterLabel });
+        }
+      }
+      for (const id of hiddenForCh) {
+        if (branchMetaByKey.has(id)) continue;
+        const match = /^(d(\d+)|full)::/.exec(id);
+        if (!match) continue;
+        const depthVal = match[1] === 'full' ? 0 : Number.parseInt(match[2], 10);
+        if (!Number.isFinite(depthVal)) continue;
+        for (const db of deduplicateBranchesByDepth(rawBranches, depthVal)) {
+          if (db.key === id) {
+            branchMetaByKey.set(id, { branch: db, chapterLabel: entry.chapterLabel });
+            break;
+          }
         }
       }
     }
@@ -974,11 +1046,20 @@ export function TrainView({
   const hiddenCountForScope = hiddenEntriesForScope.length;
 
   const availableBranches = useMemo(() => {
-    return allPoolBranches.filter((b) => {
+    return dedupedPoolBranches.filter((b) => {
       const hiddenIds = hiddenBranchesByChapter[b.chapterKey];
-      return !hiddenIds || !hiddenIds.includes(b.key);
+      if (!hiddenIds || hiddenIds.length === 0) return true;
+      if (hiddenIds.includes(b.key)) return false;
+      if (
+        b.sourceKeys &&
+        b.sourceKeys.length > 0 &&
+        b.sourceKeys.every((sk) => hiddenIds.includes(sk))
+      ) {
+        return false;
+      }
+      return true;
     });
-  }, [allPoolBranches, hiddenBranchesByChapter]);
+  }, [dedupedPoolBranches, hiddenBranchesByChapter]);
 
   const selectedIdsSignature = useMemo(
     () => Array.from(selectedLineIds).sort().join(','),
@@ -986,31 +1067,60 @@ export function TrainView({
   );
 
   const poolFilterKey = useMemo(
-    () => `${selectedVolumeId}::${selectedChapterKey}::${selectedIdsSignature}`,
-    [selectedVolumeId, selectedChapterKey, selectedIdsSignature]
+    () => `${selectedVolumeId}::${selectedChapterKey}::${selectedIdsSignature}::d${maxTrainingMoves}`,
+    [selectedVolumeId, selectedChapterKey, selectedIdsSignature, maxTrainingMoves]
   );
 
-  // Reset seen random branches, Fisher-Yates deck, and fork counters when scope changes
+  // Reset seen random branches, Fisher-Yates deck, and fork counters when scope or depth changes
   useEffect(() => {
     seenRandomBranchKeysRef.current.clear();
+    randomCompletedKeysRef.current.clear();
     randomMovePickCountsRef.current.clear();
     lastRandomBranchKeyRef.current = null;
     lastRandomBranchRef.current = null;
     randomDeckRef.current = [];
     randomDeckCursorRef.current = 0;
+    setRandomRoundFinished(false);
     setRandomProgress({ done: 0, total: availableBranches.length });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [poolFilterKey]);
 
-  // Keep random progress total synced live when variants are hidden or reactivated
+  // Keep random deck and progress synced live when variants are hidden or reactivated
   useEffect(() => {
-    const validSet = new Set(availableBranches.map((b) => b.key));
-    let validDone = 0;
-    for (const k of seenRandomBranchKeysRef.current) {
-      if (validSet.has(k)) validDone++;
+    const validByKey = new Map(availableBranches.map((b) => [b.key, b]));
+    if (randomDeckRef.current.length > 0) {
+      const nextDeck: VariationBranch[] = [];
+      const present = new Set<string>();
+      for (const card of randomDeckRef.current) {
+        const fresh = validByKey.get(card.key);
+        if (fresh) {
+          nextDeck.push(fresh);
+          present.add(fresh.key);
+        }
+      }
+      for (const fresh of availableBranches) {
+        if (!present.has(fresh.key) && !randomCompletedKeysRef.current.has(fresh.key)) {
+          nextDeck.push(fresh);
+          present.add(fresh.key);
+        }
+      }
+      randomDeckRef.current = nextDeck;
+      if (randomDeckCursorRef.current >= nextDeck.length) {
+        randomDeckCursorRef.current = Math.max(0, nextDeck.length - 1);
+      }
     }
-    setRandomProgress({ done: validDone, total: availableBranches.length });
-  }, [availableBranches]);
+
+    const total = randomDeckRef.current.length > 0 ? randomDeckRef.current.length : availableBranches.length;
+    let validCompleted = 0;
+    for (const k of randomCompletedKeysRef.current) {
+      if (validByKey.has(k)) validCompleted++;
+    }
+    const done =
+      mode === 'session' && isRandomSession && total > 0
+        ? Math.min(total, randomRoundFinished ? total : validCompleted + (isComplete ? 0 : 1))
+        : validCompleted;
+    setRandomProgress({ done, total });
+  }, [availableBranches, mode, isRandomSession, randomRoundFinished, isComplete]);
 
   const chosenLineEntry = useMemo(() => {
     if (!isSingleLineSelected) return null;
@@ -1109,6 +1219,10 @@ export function TrainView({
       let fen = line.startingFen;
       let targetBranch = branchOpts?.branchNodes ?? null;
 
+      if (targetBranch && maxTrainingPlies !== null) {
+        targetBranch = clipNodesToMaxPly(targetBranch, maxTrainingPlies);
+      }
+
       if (isFullLineCard && !targetBranch) {
         const cardStartNode =
           branchOpts?.sm2Card?.startNode ?? branchOpts?.weakItem?.startNode ?? null;
@@ -1160,9 +1274,10 @@ export function TrainView({
           ? targetBranch[initialNodes.length]
             ? [targetBranch[initialNodes.length]]
             : []
-          : initialNodes.length === 0
-            ? line.rootNodes
-            : initialNodes[initialNodes.length - 1].children;
+          : (initialNodes.length === 0
+              ? line.rootNodes
+              : getNextChildren(initialNodes[initialNodes.length - 1])
+            ).filter((n) => maxTrainingPlies === null || getMovePly(n) <= maxTrainingPlies);
 
       setActivePracticeKind(effectivePracticeKind);
       setActiveSessionMode(effectiveSessionMode);
@@ -1261,77 +1376,153 @@ export function TrainView({
     [startSession, trainSessionMode]
   );
 
-  const pickNextRandomBranch = useCallback(
-    (pool: VariationBranch[], excludeKey?: string | null): VariationBranch | null => {
-      const effectivePool = excludeKey
-        ? pool.filter((b) => b.key !== excludeKey)
-        : pool;
-      if (effectivePool.length === 0) return null;
-
-      const seen = seenRandomBranchKeysRef.current;
-      let unseen = effectivePool.filter((b) => !seen.has(b.key));
-      if (unseen.length === 0) {
-        seen.clear();
-        randomMovePickCountsRef.current.clear();
-        unseen = effectivePool.slice();
-      }
-
-      // Avoid repeating the exact same branch or the same root move family consecutively
-      const lastBranch = lastRandomBranchRef.current;
-      let candidatePool = unseen;
-      if (candidatePool.length > 1 && lastRandomBranchKeyRef.current) {
-        const withoutLast = candidatePool.filter((b) => b.key !== lastRandomBranchKeyRef.current);
-        if (withoutLast.length > 0) candidatePool = withoutLast;
-      }
-
-      if (candidatePool.length > 1 && lastBranch) {
-        const referencePool = [lastBranch, ...candidatePool];
-        const forkPly = findFirstDivergingPly(referencePool);
-        const lastFamilyKey = getBranchFamilyKey(lastBranch, forkPly);
-        const differentFamily = candidatePool.filter(
-          (b) => getBranchFamilyKey(b, forkPly) !== lastFamilyKey
-        );
-        if (differentFamily.length > 0) {
-          candidatePool = differentFamily;
-        }
-      }
-
-      const shuffledPool = shuffleFisherYates(candidatePool);
-      const picked = pickBalancedBranch(shuffledPool, randomMovePickCountsRef.current);
-      recordBranchMoveCounts(picked, randomMovePickCountsRef.current);
-      seen.add(picked.key);
-      lastRandomBranchKeyRef.current = picked.key;
-      lastRandomBranchRef.current = picked;
-      activeRandomBranchRef.current = picked;
-
-      const validKeys = new Set(effectivePool.map((b) => b.key));
-      let validDone = 0;
-      for (const k of seen) {
-        if (validKeys.has(k)) validDone++;
-      }
-      setRandomProgress({ done: validDone, total: effectivePool.length });
-      return picked;
-    },
-    []
-  );
-
   const startRandomSession = useCallback(
-    (side: 'w' | 'b', poolOverride?: VariationBranch[], excludeKey?: string | null) => {
+    (side: 'w' | 'b', poolOverride?: VariationBranch[], avoidFirstKey?: string | null) => {
       const targetPool = poolOverride ?? availableBranches;
-      const picked = pickNextRandomBranch(targetPool, excludeKey);
-      if (!picked) {
+      if (targetPool.length === 0) {
+        randomDeckRef.current = [];
+        randomDeckCursorRef.current = 0;
+        randomCompletedKeysRef.current.clear();
+        seenRandomBranchKeysRef.current.clear();
         activeRandomBranchRef.current = null;
+        setRandomRoundFinished(false);
+        setRandomProgress({ done: 0, total: 0 });
         setMode('select');
         setIsComplete(false);
         return;
       }
-      startSession(picked.line, side, null, 0, {
-        branchNodes: picked.nodes,
+
+      const deck = shuffleFisherYates(targetPool);
+      if (avoidFirstKey && deck.length > 1 && deck[0].key === avoidFirstKey) {
+        const swapIdx = 1 + Math.floor(Math.random() * (deck.length - 1));
+        [deck[0], deck[swapIdx]] = [deck[swapIdx], deck[0]];
+      }
+
+      randomDeckRef.current = deck;
+      randomDeckCursorRef.current = 0;
+      randomCompletedKeysRef.current.clear();
+      seenRandomBranchKeysRef.current = new Set([deck[0].key]);
+      lastRandomBranchKeyRef.current = deck[0].key;
+      lastRandomBranchRef.current = deck[0];
+      activeRandomBranchRef.current = deck[0];
+      setRandomRoundFinished(false);
+      setRandomProgress({ done: 1, total: deck.length });
+
+      startSession(deck[0].line, side, null, 0, {
+        branchNodes: deck[0].nodes,
         fromRandom: true,
       });
     },
-    [availableBranches, pickNextRandomBranch, startSession]
+    [availableBranches, startSession]
   );
+
+  const advanceRandomRound = useCallback(
+    (side: 'w' | 'b', markCurrentDone = true) => {
+      const current = activeRandomBranchRef.current;
+      const validByKey = new Map(availableBranches.map((b) => [b.key, b]));
+
+      const deck: VariationBranch[] = [];
+      const seenInDeck = new Set<string>();
+      for (const card of randomDeckRef.current) {
+        const fresh = validByKey.get(card.key);
+        if (fresh && !seenInDeck.has(fresh.key)) {
+          deck.push(fresh);
+          seenInDeck.add(fresh.key);
+        }
+      }
+      for (const fresh of availableBranches) {
+        if (!seenInDeck.has(fresh.key) && !randomCompletedKeysRef.current.has(fresh.key)) {
+          deck.push(fresh);
+          seenInDeck.add(fresh.key);
+        }
+      }
+      randomDeckRef.current = deck;
+
+      if (deck.length === 0) {
+        activeRandomBranchRef.current = null;
+        setRandomRoundFinished(false);
+        setRandomProgress({ done: 0, total: 0 });
+        setMode('select');
+        setIsComplete(false);
+        return;
+      }
+
+      if (markCurrentDone && current) {
+        randomCompletedKeysRef.current.add(current.key);
+      }
+
+      const startCursor = Math.min(Math.max(0, randomDeckCursorRef.current), deck.length - 1);
+      let nextIdx = -1;
+      for (let step = 1; step <= deck.length; step++) {
+        const idx = (startCursor + step) % deck.length;
+        const candidate = deck[idx];
+        if (randomCompletedKeysRef.current.has(candidate.key)) continue;
+        if (!markCurrentDone && current && candidate.key === current.key && deck.length > 1) {
+          continue;
+        }
+        nextIdx = idx;
+        break;
+      }
+
+      if (nextIdx === -1) {
+        // Fallback when skipping on the last remaining uncompleted card
+        if (!markCurrentDone && current && !randomCompletedKeysRef.current.has(current.key)) {
+          return;
+        }
+        setRandomRoundFinished(true);
+        setRandomProgress({ done: deck.length, total: deck.length });
+        setIsComplete(true);
+        return;
+      }
+
+      const nextCard = deck[nextIdx];
+      randomDeckCursorRef.current = nextIdx;
+      activeRandomBranchRef.current = nextCard;
+      lastRandomBranchKeyRef.current = nextCard.key;
+      lastRandomBranchRef.current = nextCard;
+      seenRandomBranchKeysRef.current.add(nextCard.key);
+
+      let completedInDeck = 0;
+      for (const card of deck) {
+        if (randomCompletedKeysRef.current.has(card.key)) completedInDeck++;
+      }
+      setRandomRoundFinished(false);
+      setRandomProgress({
+        done: Math.min(deck.length, completedInDeck + 1),
+        total: deck.length,
+      });
+
+      startSession(nextCard.line, side, null, 0, {
+        branchNodes: nextCard.nodes,
+        fromRandom: true,
+      });
+    },
+    [availableBranches, startSession]
+  );
+
+  // Mark card as completed in the current round immediately upon finishing it
+  useEffect(() => {
+    if (mode !== 'session' || !isRandomSession || !isComplete) return;
+    const current = activeRandomBranchRef.current;
+    if (current) {
+      randomCompletedKeysRef.current.add(current.key);
+    }
+    const validKeys = new Set(availableBranches.map((b) => b.key));
+    const deckKeys =
+      randomDeckRef.current.length > 0
+        ? randomDeckRef.current.map((b) => b.key).filter((k) => validKeys.has(k))
+        : availableBranches.map((b) => b.key);
+    const total = deckKeys.length;
+    if (total === 0) return;
+    let completedCount = 0;
+    for (const k of deckKeys) {
+      if (randomCompletedKeysRef.current.has(k)) completedCount++;
+    }
+    setRandomProgress({ done: Math.min(total, completedCount), total });
+    if (completedCount >= total) {
+      setRandomRoundFinished(true);
+    }
+  }, [mode, isRandomSession, isComplete, availableBranches]);
 
   const handleMarkBranchCompleted = useCallback(() => {
     const branch = activeRandomBranchRef.current;
@@ -1351,16 +1542,50 @@ export function TrainView({
     });
 
     seenRandomBranchKeysRef.current.delete(branchKey);
-    if (remainingPool.length > 0) {
-      startRandomSession(playerSide, remainingPool, branchKey);
-    } else {
+    randomCompletedKeysRef.current.delete(branchKey);
+    randomDeckRef.current = randomDeckRef.current.filter((b) => b.key !== branchKey);
+
+    if (remainingPool.length === 0) {
       activeRandomBranchRef.current = null;
       lastRandomBranchKeyRef.current = null;
       lastRandomBranchRef.current = null;
+      setRandomRoundFinished(false);
+      setRandomProgress({ done: 0, total: 0 });
       setMode('select');
       setIsComplete(false);
+      return;
     }
-  }, [availableBranches, playerSide, startRandomSession]);
+
+    const nextInDeck = randomDeckRef.current.find(
+      (b) => !randomCompletedKeysRef.current.has(b.key)
+    );
+    if (!nextInDeck) {
+      setRandomRoundFinished(true);
+      setRandomProgress({
+        done: remainingPool.length,
+        total: remainingPool.length,
+      });
+      setIsComplete(true);
+      return;
+    }
+
+    const nextIdx = randomDeckRef.current.findIndex((b) => b.key === nextInDeck.key);
+    randomDeckCursorRef.current = nextIdx >= 0 ? nextIdx : 0;
+    activeRandomBranchRef.current = nextInDeck;
+    lastRandomBranchKeyRef.current = nextInDeck.key;
+    lastRandomBranchRef.current = nextInDeck;
+    seenRandomBranchKeysRef.current.add(nextInDeck.key);
+    const total = randomDeckRef.current.length;
+    const completedCount = randomDeckRef.current.filter((b) =>
+      randomCompletedKeysRef.current.has(b.key)
+    ).length;
+    setRandomRoundFinished(false);
+    setRandomProgress({ done: Math.min(total, completedCount + 1), total });
+    startSession(nextInDeck.line, playerSide, null, 0, {
+      branchNodes: nextInDeck.nodes,
+      fromRandom: true,
+    });
+  }, [availableBranches, playerSide, startSession]);
 
   const handleReactivateHiddenBranch = useCallback((chapterKey: string, branchKey: string) => {
     setHiddenBranchesByChapter((prev) => {
@@ -1456,10 +1681,18 @@ export function TrainView({
 
   const targetNextNode = useMemo(() => {
     if (activeBranchNodes) {
-      return activeBranchNodes[playedNodes.length] ?? null;
+      const node = activeBranchNodes[playedNodes.length] ?? null;
+      if (node && maxTrainingPlies !== null && getMovePly(node) > maxTrainingPlies) {
+        return null;
+      }
+      return node;
     }
-    return expectedNextNodes[0] ?? null;
-  }, [activeBranchNodes, playedNodes.length, expectedNextNodes]);
+    const candidate = expectedNextNodes[0] ?? null;
+    if (candidate && maxTrainingPlies !== null && getMovePly(candidate) > maxTrainingPlies) {
+      return null;
+    }
+    return candidate;
+  }, [activeBranchNodes, playedNodes.length, expectedNextNodes, maxTrainingPlies]);
 
   const currentTurn = currentFen ? getTurnFromFen(currentFen) : 'w';
 
@@ -1526,19 +1759,26 @@ export function TrainView({
       setHintSquares(null);
       hintAssistedPlyRef.current = null;
       setSelectedSquare(null);
+      const rawOppChildren = getNextChildren(oppMove);
       const hasNextMove =
         followedTargetBranch && activeBranchNodes
-          ? nextPlayedLen < activeBranchNodes.length
-          : getNextChildren(oppMove).some(
-              (c) => !isFullLineCardSession || maxTrainingPlies === null || getMovePly(c) <= maxTrainingPlies
+          ? nextPlayedLen < activeBranchNodes.length &&
+            (maxTrainingPlies === null || getMovePly(activeBranchNodes[nextPlayedLen]) <= maxTrainingPlies)
+          : rawOppChildren.some(
+              (c) => maxTrainingPlies === null || getMovePly(c) <= maxTrainingPlies
             );
       const oppComments = collectNodeComments(oppMove);
 
       if (!hasNextMove) {
+        const stoppedByDepth =
+          maxTrainingPlies !== null &&
+          rawOppChildren.some((c) => getMovePly(c) > maxTrainingPlies);
         setIsComplete(true);
         setFeedback({
           kind: 'opponent',
-          title: `El rival jugó ${formatMoveNumberPrefix(oppMove)} — fin de la variante.`,
+          title: stoppedByDepth
+            ? `El rival jugó ${formatMoveNumberPrefix(oppMove)} — límite de ${maxTrainingMoves} jugadas.`
+            : `El rival jugó ${formatMoveNumberPrefix(oppMove)} — fin de la variante.`,
           comments: oppComments,
         });
       } else {
@@ -1555,8 +1795,8 @@ export function TrainView({
       playedNodes.length,
       activeBranchNodes,
       playerSide,
-      isFullLineCardSession,
       maxTrainingPlies,
+      maxTrainingMoves,
     ]
   );
 
@@ -1982,16 +2222,19 @@ export function TrainView({
         setActiveBranchNodes(null);
       }
 
+      const rawPlayerChildren = getNextChildren(matchedNode);
       const hasMore =
         !isSinglePositionCardMode &&
         (activeBranchNodes && matchesTargetBranch
-          ? nextPlayedLen < activeBranchNodes.length
-          : matchedNode.children.some(
-              (c) =>
-                !isFullLineCardSession ||
-                maxTrainingPlies === null ||
-                getMovePly(c) <= maxTrainingPlies
+          ? nextPlayedLen < activeBranchNodes.length &&
+            (maxTrainingPlies === null || getMovePly(activeBranchNodes[nextPlayedLen]) <= maxTrainingPlies)
+          : rawPlayerChildren.some(
+              (c) => maxTrainingPlies === null || getMovePly(c) <= maxTrainingPlies
             ));
+      const stoppedByDepth =
+        !isSinglePositionCardMode &&
+        maxTrainingPlies !== null &&
+        rawPlayerChildren.some((c) => getMovePly(c) > maxTrainingPlies);
       setFeedback({
         kind: isMainline ? 'correct' : 'subvariation',
         title: isMainline
@@ -2003,7 +2246,9 @@ export function TrainView({
             ? 'Tarjeta resuelta y programada en SM-2.'
             : isFullLineCardSession
               ? 'Línea completada. Actualizando SM-2 de las posiciones evaluadas.'
-              : 'Has completado esta variante.',
+              : stoppedByDepth
+                ? `Profundidad máxima (${maxTrainingMoves} jug.) alcanzada.`
+                : 'Has completado esta variante.',
         comments: moveComments,
       });
 
@@ -2025,6 +2270,7 @@ export function TrainView({
       targetNextNode,
       playedNodes.length,
       maxTrainingPlies,
+      maxTrainingMoves,
       positionRefsByFen,
       searchIndex.lines,
       isFullLineCardSession,
@@ -2162,11 +2408,12 @@ export function TrainView({
       if (isComplete) {
         if (
           isRandomSession &&
+          !randomRoundFinished &&
           availableBranches.length > 0 &&
           (e.key === 'ArrowRight' || e.key === 'Enter')
         ) {
           e.preventDefault();
-          startRandomSession(playerSide);
+          advanceRandomRound(playerSide, true);
         }
         return;
       }
@@ -2189,8 +2436,9 @@ export function TrainView({
     mode,
     isComplete,
     isRandomSession,
+    randomRoundFinished,
     availableBranches.length,
-    startRandomSession,
+    advanceRandomRound,
     playerSide,
     isWaitingForOpponent,
     handlePlayOpponentMove,
@@ -2235,20 +2483,27 @@ export function TrainView({
     setStreak(0);
     triggerFlash(target.to, 'green');
 
+    const rawRevealChildren = getNextChildren(target);
     const hasMore =
       !isSinglePositionCardMode &&
       (activeBranchNodes
-        ? nextPlayedLen < activeBranchNodes.length
-        : target.children.some(
-            (c) =>
-              !isFullLineCardSession ||
-              maxTrainingPlies === null ||
-              getMovePly(c) <= maxTrainingPlies
+        ? nextPlayedLen < activeBranchNodes.length &&
+          (maxTrainingPlies === null || getMovePly(activeBranchNodes[nextPlayedLen]) <= maxTrainingPlies)
+        : rawRevealChildren.some(
+            (c) => maxTrainingPlies === null || getMovePly(c) <= maxTrainingPlies
           ));
+    const stoppedByDepth =
+      !isSinglePositionCardMode &&
+      maxTrainingPlies !== null &&
+      rawRevealChildren.some((c) => getMovePly(c) > maxTrainingPlies);
     setFeedback({
       kind: 'revealed',
       title: `Solución: ${formatMoveNumberPrefix(target)} (contada como ayudada)`,
-      detail: hasMore ? undefined : 'Fin de la variante.',
+      detail: hasMore
+        ? undefined
+        : stoppedByDepth
+          ? `Profundidad máxima (${maxTrainingMoves} jug.) alcanzada.`
+          : 'Fin de la variante.',
       comments: moveComments,
     });
     if (!hasMore) {
@@ -2265,6 +2520,10 @@ export function TrainView({
     if (activePracticeKind === 'weak' && activeWeakTarget) {
       launchWeakItem(activeWeakTarget, weakQueueIndex, activeSessionMode);
       return;
+    }
+    if (isRandomSession && activeRandomBranchRef.current) {
+      randomCompletedKeysRef.current.delete(activeRandomBranchRef.current.key);
+      setRandomRoundFinished(false);
     }
     const retryBranchNodes = isRandomSession
       ? (activeRandomBranchRef.current?.nodes ?? activeBranchNodes)
@@ -2696,15 +2955,21 @@ export function TrainView({
                   <span>
                     {availableBranches.length}{' '}
                     {availableBranches.length === 1
-                      ? 'variante / subvariante en el pool'
-                      : 'variantes / subvariantes en el pool'}
+                      ? 'variante única'
+                      : 'variantes únicas'}
+                    {allPoolBranches.length > dedupedPoolBranches.length && (
+                      <span className="text-[#6E7789]">
+                        {' '}
+                        (de {allPoolBranches.length} subramas)
+                      </span>
+                    )}
                   </span>
                   <span className="text-[#4F5666]" aria-hidden="true">·</span>
                   <span>
-                    {randomProgress.done > 0 && randomProgress.done < availableBranches.length
-                      ? `Barajado aleatorio (${randomProgress.done}/${availableBranches.length} vistas)`
-                      : 'Barajado aleatorio (Fisher-Yates) sin repetir'}
+                    {maxTrainingMoves > 0 ? `Hasta jug. ${maxTrainingMoves}` : 'Línea completa'}
                   </span>
+                  <span className="text-[#4F5666]" aria-hidden="true">·</span>
+                  <span>Ronda sin repetir</span>
                 </div>
 
                 <button
@@ -3110,6 +3375,38 @@ export function TrainView({
                   >
                     Jugar con Negras
                   </button>
+                </div>
+              </div>
+
+              <div>
+                <span className="mb-1.5 block text-[11.5px] text-[#8F98AB]">
+                  Profundidad máxima
+                </span>
+                <div
+                  role="radiogroup"
+                  aria-label="Profundidad máxima de entrenamiento"
+                  className="flex gap-1"
+                >
+                  {MAX_MOVES_OPTIONS.map((opt) => {
+                    const active = maxTrainingMoves === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        onClick={() => setMaxTrainingMoves(opt.value)}
+                        title={opt.label}
+                        className={`flex-1 whitespace-nowrap rounded border px-2 py-2 text-[12px] font-medium transition-colors max-md:min-h-[38px] max-md:px-1.5 ${
+                          active
+                            ? 'border-[#C9A462]/60 bg-[#C9A462]/15 text-[#F4EBD7]'
+                            : 'border-white/[0.1] bg-[#0F1115] text-[#9BA3B4] hover:border-white/[0.2] hover:text-[#ECEEF2]'
+                        }`}
+                      >
+                        {opt.shortLabel}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -4087,13 +4384,21 @@ export function TrainView({
                 )}
               </>
             )}
+            {!isCardSession && maxTrainingMoves > 0 && (
+              <>
+                <span className="text-[#4F5666]" aria-hidden="true">·</span>
+                <span className="font-mono text-[11px] tabular-nums text-[#8F98AB]">
+                  Máx. {maxTrainingMoves} jug.
+                </span>
+              </>
+            )}
             {isRandomSession && randomProgress.total > 0 && (
               <>
                 <span className="text-[#4F5666]" aria-hidden="true">·</span>
                 <span className="inline-flex items-center gap-1 text-[#D8B779]">
                   <Shuffle className="h-3 w-3" aria-hidden="true" />
                   <span className="font-mono text-[11.5px] tabular-nums">
-                    {randomProgress.done}/{randomProgress.total}
+                    {randomProgress.done} / {randomProgress.total}
                   </span>
                 </span>
               </>
@@ -4115,7 +4420,7 @@ export function TrainView({
                   siguiente jugada
                 </>
               )
-            ) : isComplete && isRandomSession ? (
+            ) : isComplete && isRandomSession && !randomRoundFinished ? (
               <>
                 <kbd className="rounded border border-white/[0.14] bg-[#161920] px-1.5 py-0.5 font-mono text-[10.5px] text-[#C8D0DF]">
                   →
@@ -4259,29 +4564,56 @@ export function TrainView({
                 </button>
               )}
               {isRandomSession && availableBranches.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => startRandomSession(playerSide)}
-                  className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-md bg-[#C9A462] px-3 py-2 text-[13px] font-semibold text-[#111317]"
-                >
-                  <Shuffle className="h-3.5 w-3.5" aria-hidden="true" />
-                  Siguiente variante
-                </button>
+                randomRoundFinished ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      startRandomSession(
+                        playerSide,
+                        undefined,
+                        activeRandomBranchRef.current?.key
+                      )
+                    }
+                    className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-md bg-[#C9A462] px-3 py-2 text-[13px] font-semibold text-[#111317]"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                    Repetir ronda ({randomProgress.total})
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => advanceRandomRound(playerSide, true)}
+                    className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-md bg-[#C9A462] px-3 py-2 text-[13px] font-semibold text-[#111317]"
+                  >
+                    <Shuffle className="h-3.5 w-3.5" aria-hidden="true" />
+                    Siguiente variante
+                  </button>
+                )
               )}
               <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={handleRepeatLine}
-                  className={`inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-md px-2.5 py-2 text-[12px] ${
-                    isRandomSession || activePracticeKind !== 'normal'
-                      ? 'border border-white/[0.14] bg-[#161920] font-medium text-[#ECEEF2]'
-                      : 'bg-[#C9A462] font-semibold text-[#111317]'
-                  }`}
-                >
-                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                  Repetir
-                </button>
-                {isRandomSession && activeRandomBranchRef.current && (
+                {isRandomSession && randomRoundFinished ? (
+                  <button
+                    type="button"
+                    onClick={handleBackToSelector}
+                    className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-md border border-white/[0.14] bg-[#161920] px-2.5 py-2 text-[12px] font-medium text-[#ECEEF2]"
+                  >
+                    Cambiar capítulo / prof.
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleRepeatLine}
+                    className={`inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-md px-2.5 py-2 text-[12px] ${
+                      isRandomSession || activePracticeKind !== 'normal'
+                        ? 'border border-white/[0.14] bg-[#161920] font-medium text-[#ECEEF2]'
+                        : 'bg-[#C9A462] font-semibold text-[#111317]'
+                    }`}
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                    Repetir
+                  </button>
+                )}
+                {isRandomSession && activeRandomBranchRef.current && !randomRoundFinished && (
                   <button
                     type="button"
                     onClick={handleMarkBranchCompleted}
@@ -4289,6 +4621,16 @@ export function TrainView({
                   >
                     <Check className="h-3.5 w-3.5" aria-hidden="true" />
                     Completada
+                  </button>
+                )}
+                {isRandomSession && randomRoundFinished && (
+                  <button
+                    type="button"
+                    onClick={handleRepeatLine}
+                    className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-md border border-white/[0.12] bg-[#161920] px-3 py-2 text-[12px] font-medium text-[#9BA3B4]"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                    Repetir línea
                   </button>
                 )}
               </div>
@@ -4540,7 +4882,9 @@ export function TrainView({
                 <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-[#8ED0AC]" aria-hidden="true" />
                 <div>
                   <h2 className="font-serif text-[19px] font-semibold text-[#ECEEF2]">
-                    Línea completada
+                    {isRandomSession && randomRoundFinished
+                      ? `¡Ronda completada! (${randomProgress.total} / ${randomProgress.total})`
+                      : 'Línea completada'}
                   </h2>
                   <p className="mt-0.5 text-[12.5px] text-[#B8D8C6]">
                     Precisión sin ayuda:{' '}
@@ -4703,14 +5047,31 @@ export function TrainView({
                   </button>
                 )}
                 {isRandomSession && availableBranches.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => startRandomSession(playerSide)}
-                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#C9A462] px-3 py-2 text-[12.5px] font-semibold text-[#111317] hover:bg-[#D8B779]"
-                  >
-                    <Shuffle className="h-3.5 w-3.5" aria-hidden="true" />
-                    Siguiente variante aleatoria
-                  </button>
+                  randomRoundFinished ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        startRandomSession(
+                          playerSide,
+                          undefined,
+                          activeRandomBranchRef.current?.key
+                        )
+                      }
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#C9A462] px-3 py-2 text-[12.5px] font-semibold text-[#111317] hover:bg-[#D8B779]"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                      Repetir ronda ({randomProgress.total})
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => advanceRandomRound(playerSide, true)}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#C9A462] px-3 py-2 text-[12.5px] font-semibold text-[#111317] hover:bg-[#D8B779]"
+                    >
+                      <Shuffle className="h-3.5 w-3.5" aria-hidden="true" />
+                      Siguiente variante aleatoria
+                    </button>
+                  )
                 )}
                 {isRandomSession && activeRandomBranchRef.current && (
                   <button
@@ -4740,7 +5101,9 @@ export function TrainView({
                     onClick={handleBackToSelector}
                     className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md border border-white/[0.14] bg-[#161920] px-3 py-2 text-[12.5px] font-medium text-[#ECEEF2] hover:border-[#C9A462]/50"
                   >
-                    Elegir otra variante
+                    {isRandomSession && randomRoundFinished
+                      ? 'Cambiar capítulo / profundidad'
+                      : 'Elegir otra variante'}
                   </button>
                 </div>
               </div>
@@ -4863,7 +5226,7 @@ export function TrainView({
                 {isRandomSession && availableBranches.length > 1 && (
                   <button
                     type="button"
-                    onClick={() => startRandomSession(playerSide)}
+                    onClick={() => advanceRandomRound(playerSide, false)}
                     className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md border border-[#C9A462]/35 bg-[#C9A462]/[0.08] px-3 py-1.5 text-[12px] font-medium text-[#E8D2A7] hover:bg-[#C9A462]/15"
                   >
                     <Shuffle className="h-3.5 w-3.5" aria-hidden="true" />
