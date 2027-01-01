@@ -539,8 +539,8 @@ function escapePgnHeaderValue(value: string): string {
 }
 
 /**
- * Renders a single PDF page to an offscreen <canvas> (default scale: 1.4, JPEG quality: 0.75)
- * and encodes it as raw base64 (without the data URL prefix).
+ * Renders a single PDF page to an offscreen <canvas> (default scale: 1.6, JPEG quality: 0.82,
+ * grayscale enabled for sharper text contrast) and encodes it as raw base64 (without the data URL prefix).
  */
 export async function renderPdfPageToBase64(
   pdfDoc: pdfjsLib.PDFDocumentProxy,
@@ -549,11 +549,13 @@ export async function renderPdfPageToBase64(
     scale?: number;
     mimeType?: 'image/jpeg' | 'image/png';
     quality?: number;
+    grayscale?: boolean;
   }
 ): Promise<{ base64: string; mimeType: 'image/jpeg' | 'image/png' }> {
-  const scale = options?.scale ?? 1.4;
+  const scale = options?.scale ?? 1.6;
   const mimeType = options?.mimeType ?? 'image/jpeg';
-  const quality = options?.quality ?? 0.75;
+  const quality = options?.quality ?? 0.82;
+  const grayscale = options?.grayscale ?? true;
 
   const clamped = Math.max(1, Math.min(pdfDoc.numPages, pageNumber));
   const page = await pdfDoc.getPage(clamped);
@@ -578,6 +580,18 @@ export async function renderPdfPageToBase64(
       canvas,
       viewport,
     }).promise;
+
+    if (grayscale && mimeType === 'image/jpeg' && canvas.width > 0 && canvas.height > 0) {
+      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const data = imageData.data;
+      for (let i = 0; i < data.length; i += 4) {
+        const lum = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+        data[i] = lum;
+        data[i + 1] = lum;
+        data[i + 2] = lum;
+      }
+      ctx.putImageData(imageData, 0, 0);
+    }
 
     const dataUrl =
       mimeType === 'image/jpeg'
@@ -616,11 +630,24 @@ function chunkConsecutivePages(pageNumbers: number[], maxBatchSize: number): num
   return chunks;
 }
 
+function isDailyQuotaErrorMessage(message: string): boolean {
+  return /per day|daily quota|requests per day|cuota diaria/i.test(message);
+}
+
+function normalizeVisionChunkWithPageMarker(pgnText: string, pageLabel: string): string {
+  const startsWithHeader = /^\[\s*[A-Za-z0-9_]+\s+"(?:\\.|[^"\\])*"\s*\]/.test(pgnText);
+  const hasPageMarker = /\{\[%page\s+PDF\s+p\./i.test(pgnText);
+  // Never wrap or prefix PGN header blocks with {...} comments so splitPgnGames detects every game.
+  return startsWithHeader || hasPageMarker
+    ? pgnText
+    : `{[%page ${pageLabel}]}\n${pgnText}`;
+}
+
 /**
  * Transcribes selected PDF pages purely from their rendered images
- * (default scale: 1.4, JPEG quality: 0.75) via our server-side Gemini Vision endpoint
+ * (default scale: 1.6, JPEG quality: 0.82, grayscale) via our server-side Gemini Vision endpoint
  * (/api/vision/transcribe-page), sending consecutive pages sequentially in balanced
- * batches (up to 5 pages) with no artificial pause between batches.
+ * batches (up to 5 pages) with single-level per-page fallback on non-daily-quota batch failures.
  * Hidden PDF OCR text is NEVER sent.
  */
 export async function transcribePdfPagesWithVision(
@@ -630,6 +657,7 @@ export async function transcribePdfPagesWithVision(
     scale?: number;
     quality?: number;
     mimeType?: 'image/jpeg' | 'image/png';
+    grayscale?: boolean;
     batchSize?: number;
     interBatchDelayMs?: number;
     bookTitle?: string;
@@ -642,9 +670,10 @@ export async function transcribePdfPagesWithVision(
     onBatchLog?: (entry: VisionBatchLogEntry) => void;
   }
 ): Promise<VisionTranscriptionBatchResult> {
-  const effectiveScale = options?.scale ?? 1.4;
-  const effectiveQuality = options?.quality ?? 0.75;
+  const effectiveScale = options?.scale ?? 1.6;
+  const effectiveQuality = options?.quality ?? 0.82;
   const effectiveMimeType = options?.mimeType ?? 'image/jpeg';
+  const effectiveGrayscale = options?.grayscale ?? true;
   const effectiveBatchSize = options?.batchSize ?? DEFAULT_VISION_BATCH_SIZE;
 
   const dataCopy = pdfBuffer.slice(0);
@@ -685,6 +714,9 @@ export async function transcribePdfPagesWithVision(
       }> = [];
 
       const tBatchStart = performance.now();
+      let batchFailureMsg: string | null = null;
+      let batchFailureStatus: number | null = null;
+
       try {
         const tRenderStart = performance.now();
         for (const pageNumber of batchPages) {
@@ -692,6 +724,7 @@ export async function transcribePdfPagesWithVision(
             scale: effectiveScale,
             quality: effectiveQuality,
             mimeType: effectiveMimeType,
+            grayscale: effectiveGrayscale,
           });
           renderedPages.push({
             imageBase64: base64,
@@ -700,7 +733,7 @@ export async function transcribePdfPagesWithVision(
           });
         }
         console.info(
-          `[Vision] Render PDF -> JPEG: ${Math.round(performance.now() - tRenderStart)} ms (lote ${batchNumber}, ${batchPages.length} pág., scale ${effectiveScale}, q=${effectiveQuality})`
+          `[Vision] Render PDF -> JPEG: ${Math.round(performance.now() - tRenderStart)} ms (lote ${batchNumber}, ${batchPages.length} pág., scale ${effectiveScale}, q=${effectiveQuality}${effectiveGrayscale ? ', grises' : ''})`
         );
 
         const tApiStart = performance.now();
@@ -726,7 +759,8 @@ export async function transcribePdfPagesWithVision(
         );
 
         if (!response.ok) {
-          const errMsg =
+          batchFailureStatus = response.status;
+          batchFailureMsg =
             payload.error ||
             `Error del servidor (${response.status}) al transcribir ${batchLabel}.`;
           const failEntry: VisionBatchLogEntry = {
@@ -734,21 +768,12 @@ export async function transcribePdfPagesWithVision(
             pageNumbers: batchPages,
             pageLabel: shortRangeLabel,
             durationMs: Math.round(performance.now() - tBatchStart),
-            error: errMsg,
-            message: `[Vision] Lote ${batchNumber} (${shortRangeLabel}) falló en ${apiRoundTripMs} ms: ${errMsg}`,
+            error: batchFailureMsg,
+            message: `[Vision] Lote ${batchNumber} (${shortRangeLabel}) falló en ${apiRoundTripMs} ms: ${batchFailureMsg}`,
           };
           console.warn(failEntry.message);
           batchLogs.push(failEntry);
           options?.onBatchLog?.(failEntry);
-
-          for (const pageNumber of batchPages) {
-            results.push({
-              pageNumber,
-              pgnText: '',
-              error: errMsg,
-            });
-          }
-          bodyChunks.push(`{[%page ${batchLabel}] Pendiente de reintentar: ${errMsg.replace(/[{}]/g, '')}}`);
         } else {
           const effectiveDuration = payload.durationMs ?? apiRoundTripMs;
           const okEntry: VisionBatchLogEntry = {
@@ -772,18 +797,11 @@ export async function transcribePdfPagesWithVision(
           });
           if (pgnText) {
             succeededCount += batchPages.length;
-            const startsWithHeader = /^\[\s*[A-Za-z0-9_]+\s+"(?:\\.|[^"\\])*"\s*\]/.test(pgnText);
-            const hasPageMarker = /\{\[%page\s+PDF\s+p\./i.test(pgnText);
-            // Never wrap or prefix PGN header blocks with {...} comments so splitPgnGames detects every game.
-            const normalizedChunk =
-              startsWithHeader || hasPageMarker
-                ? pgnText
-                : `{[%page ${batchLabel}]}\n${pgnText}`;
-            bodyChunks.push(normalizedChunk);
+            bodyChunks.push(normalizeVisionChunkWithPageMarker(pgnText, batchLabel));
           }
         }
       } catch (err) {
-        const errMsg =
+        batchFailureMsg =
           err instanceof Error
             ? err.message
             : `Error de red al transcribir ${batchLabel}.`;
@@ -792,25 +810,159 @@ export async function transcribePdfPagesWithVision(
           pageNumbers: batchPages,
           pageLabel: shortRangeLabel,
           durationMs: Math.round(performance.now() - tBatchStart),
-          error: errMsg,
-          message: `[Vision] Lote ${batchNumber} (${shortRangeLabel}) error de red: ${errMsg}`,
+          error: batchFailureMsg,
+          message: `[Vision] Lote ${batchNumber} (${shortRangeLabel}) error de red: ${batchFailureMsg}`,
         };
         console.warn(errEntry.message);
         batchLogs.push(errEntry);
         options?.onBatchLog?.(errEntry);
-
-        for (const pageNumber of batchPages) {
-          results.push({
-            pageNumber,
-            pgnText: '',
-            error: errMsg,
-          });
-        }
-        bodyChunks.push(`{[%page ${batchLabel}] Pendiente de reintentar: ${errMsg.replace(/[{}]/g, '')}}`);
-      } finally {
-        // Release large base64 strings immediately after each batch finishes
-        renderedPages.length = 0;
       }
+
+      // Single-level automatic fallback: when a multi-page batch fails for a reason other than
+      // daily quota exhaustion, retry each already-rendered page individually in original order.
+      if (batchFailureMsg !== null) {
+        const isDailyQuota =
+          (batchFailureStatus === 429 || batchFailureStatus === null) &&
+          isDailyQuotaErrorMessage(batchFailureMsg);
+        const canFallbackIndividually =
+          renderedPages.length > 1 && !isDailyQuota;
+
+        if (!canFallbackIndividually) {
+          for (const pageNumber of batchPages) {
+            results.push({
+              pageNumber,
+              pgnText: '',
+              error: batchFailureMsg,
+            });
+          }
+          bodyChunks.push(
+            `{[%page ${batchLabel}] Pendiente de reintentar: ${batchFailureMsg.replace(/[{}]/g, '')}}`
+          );
+        } else {
+          let abortRemainingDueToQuota = false;
+          let quotaAbortMsg = '';
+
+          for (const pagePayload of renderedPages) {
+            const pNum = pagePayload.pageNumber;
+            const singleShort = `p. ${pNum}`;
+            const singleLabel = `PDF ${singleShort}`;
+
+            if (abortRemainingDueToQuota) {
+              results.push({
+                pageNumber: pNum,
+                pgnText: '',
+                error: quotaAbortMsg,
+              });
+              bodyChunks.push(
+                `{[%page ${singleLabel}] Pendiente de reintentar: ${quotaAbortMsg.replace(/[{}]/g, '')}}`
+              );
+              continue;
+            }
+
+            const tSingleStart = performance.now();
+            try {
+              const singleResp = await fetch('/api/vision/transcribe-page', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  pages: [pagePayload],
+                  bookTitle: options?.bookTitle,
+                  chapterTitle: options?.chapterTitle,
+                }),
+              });
+              const singlePayload = (await singleResp.json().catch(() => ({}))) as {
+                pgnText?: string;
+                error?: string;
+                model?: string;
+                durationMs?: number;
+              };
+              const singleDuration =
+                singlePayload.durationMs ?? Math.round(performance.now() - tSingleStart);
+
+              if (!singleResp.ok) {
+                const singleErr =
+                  singlePayload.error ||
+                  `Error del servidor (${singleResp.status}) al transcribir ${singleLabel}.`;
+                const singleFailLog: VisionBatchLogEntry = {
+                  batchNumber,
+                  pageNumbers: [pNum],
+                  pageLabel: `${singleShort} (fallback)`,
+                  durationMs: singleDuration,
+                  error: singleErr,
+                  message: `[Vision] Reintento individual (${singleShort}) falló en ${singleDuration} ms: ${singleErr}`,
+                };
+                console.warn(singleFailLog.message);
+                batchLogs.push(singleFailLog);
+                options?.onBatchLog?.(singleFailLog);
+
+                results.push({
+                  pageNumber: pNum,
+                  pgnText: '',
+                  error: singleErr,
+                });
+                bodyChunks.push(
+                  `{[%page ${singleLabel}] Pendiente de reintentar: ${singleErr.replace(/[{}]/g, '')}}`
+                );
+
+                if (singleResp.status === 429 && isDailyQuotaErrorMessage(singleErr)) {
+                  abortRemainingDueToQuota = true;
+                  quotaAbortMsg = singleErr;
+                }
+              } else {
+                const singleOkLog: VisionBatchLogEntry = {
+                  batchNumber,
+                  pageNumbers: [pNum],
+                  pageLabel: `${singleShort} (fallback)`,
+                  model: singlePayload.model,
+                  durationMs: singleDuration,
+                  message: `[Vision] Reintento individual (${singleShort}) procesado en ${singleDuration} ms`,
+                };
+                console.info(singleOkLog.message);
+                batchLogs.push(singleOkLog);
+                options?.onBatchLog?.(singleOkLog);
+
+                const pgnText = (singlePayload.pgnText ?? '').trim();
+                results.push({
+                  pageNumber: pNum,
+                  pgnText,
+                });
+                if (pgnText) {
+                  succeededCount += 1;
+                  bodyChunks.push(normalizeVisionChunkWithPageMarker(pgnText, singleLabel));
+                }
+              }
+            } catch (singleErrObj) {
+              const singleErr =
+                singleErrObj instanceof Error
+                  ? singleErrObj.message
+                  : `Error de red al transcribir ${singleLabel}.`;
+              const singleNetLog: VisionBatchLogEntry = {
+                batchNumber,
+                pageNumbers: [pNum],
+                pageLabel: `${singleShort} (fallback)`,
+                durationMs: Math.round(performance.now() - tSingleStart),
+                error: singleErr,
+                message: `[Vision] Reintento individual (${singleShort}) error de red: ${singleErr}`,
+              };
+              console.warn(singleNetLog.message);
+              batchLogs.push(singleNetLog);
+              options?.onBatchLog?.(singleNetLog);
+
+              results.push({
+                pageNumber: pNum,
+                pgnText: '',
+                error: singleErr,
+              });
+              bodyChunks.push(
+                `{[%page ${singleLabel}] Pendiente de reintentar: ${singleErr.replace(/[{}]/g, '')}}`
+              );
+            }
+          }
+        }
+      }
+
+      // Release large base64 strings immediately after each batch finishes
+      renderedPages.length = 0;
 
       completed += batchPages.length;
       options?.onProgress?.(completed, total, batchPages[batchPages.length - 1]);
@@ -844,7 +996,7 @@ export async function transcribePdfPagesWithVision(
     `[Page "${escapePgnHeaderValue(pdfRange)}"]`,
     `[PdfPages "${escapePgnHeaderValue(pdfRange)}"]`,
     `[SourceFormat "pdf_vision"]`,
-    `[ExtractionMethod "Gemini Vision (scale ${effectiveScale}, JPEG q=${effectiveQuality}, OCR ignored)"]`
+    `[ExtractionMethod "Gemini Vision (scale ${effectiveScale}, JPEG q=${effectiveQuality}${effectiveGrayscale ? ', grayscale' : ''}, OCR ignored)"]`
   );
   if (options?.sourceFileName) {
     headers.push(`[SourceFile "${escapePgnHeaderValue(options.sourceFileName)}"]`);

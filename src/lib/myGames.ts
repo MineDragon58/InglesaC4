@@ -42,6 +42,18 @@ export interface RepertoireComparisonResult {
   inBookPlySet: Set<number>;
   /** All ply indices anywhere in the game whose position exists in the repertoire (for info) */
   anyMatchPlySet: Set<number>;
+  /** Matched PositionRecord for each ply in anyMatchPlySet */
+  matchedRecordByPly: Map<number, PositionRecord>;
+  /** Best PositionEntry to jump straight into Estudio for each ply in anyMatchPlySet */
+  matchedEntryByPly: Map<number, PositionEntry>;
+  /** First ply index after leaving book where the game re-enters the repertoire by transposition */
+  firstReentryPly: number | null;
+  /** Highest ply index anywhere in the game matching the repertoire (-1 if none) */
+  lastAnyMatchPly: number;
+  /** Best entry at lastAnyMatchPly (includes post-deviation transpositions) */
+  lastAnyMatchEntry: PositionEntry | null;
+  /** Unique comments at lastAnyMatchPly */
+  lastAnyMatchComments: Array<{ sourceLabel: string; chapterLabel: string; pageLabel: string; text: string }>;
   /** Last matched PositionRecord (for chapter/page/comments) */
   lastMatchedRecord: PositionRecord | null;
   /** Best entry to jump straight into Estudio */
@@ -333,6 +345,15 @@ function collectCommentsFromRecord(
   return out;
 }
 
+function pickPreferredEntry(record: PositionRecord): PositionEntry | null {
+  return (
+    record.arrivingEntries.find((e) => e.node !== null && e.comments.length > 0) ??
+    record.arrivingEntries.find((e) => e.node !== null) ??
+    record.arrivingEntries[0] ??
+    null
+  );
+}
+
 /**
  * Compares a user game against the loaded repertoire DatabaseIndex using
  * normalized 4-field FEN matching so transpositions are detected automatically.
@@ -343,6 +364,8 @@ export function compareGameWithRepertoire(
 ): RepertoireComparisonResult {
   const inBookPlySet = new Set<number>();
   const anyMatchPlySet = new Set<number>();
+  const matchedRecordByPly = new Map<number, PositionRecord>();
+  const matchedEntryByPly = new Map<number, PositionEntry>();
 
   const startRec = queryPosition(index, game.startingFen);
   if (!startRec.isDocumented) {
@@ -351,6 +374,12 @@ export function compareGameWithRepertoire(
       allInBook: false,
       inBookPlySet,
       anyMatchPlySet,
+      matchedRecordByPly,
+      matchedEntryByPly,
+      firstReentryPly: null,
+      lastAnyMatchPly: -1,
+      lastAnyMatchEntry: null,
+      lastAnyMatchComments: [],
       lastMatchedRecord: null,
       lastMatchedEntry: null,
       lastMatchedComments: [],
@@ -360,6 +389,9 @@ export function compareGameWithRepertoire(
 
   let lastMatchedPly = -1;
   let lastMatchedRecord: PositionRecord = startRec;
+  let firstReentryPly: number | null = null;
+  let lastAnyMatchPly = -1;
+  let lastAnyMatchRecord: PositionRecord | null = null;
   let firstDeviation: RepertoireDeviation | null = null;
   let stillInOpeningPrefix = true;
 
@@ -369,10 +401,20 @@ export function compareGameWithRepertoire(
 
     if (afterRec.isDocumented) {
       anyMatchPlySet.add(i);
+      matchedRecordByPly.set(i, afterRec);
+      const entry = pickPreferredEntry(afterRec);
+      if (entry) {
+        matchedEntryByPly.set(i, entry);
+      }
+      lastAnyMatchPly = i;
+      lastAnyMatchRecord = afterRec;
+
       if (stillInOpeningPrefix) {
         inBookPlySet.add(i);
         lastMatchedPly = i;
         lastMatchedRecord = afterRec;
+      } else if (firstReentryPly === null) {
+        firstReentryPly = i;
       }
     } else if (stillInOpeningPrefix) {
       stillInOpeningPrefix = false;
@@ -392,17 +434,25 @@ export function compareGameWithRepertoire(
   }
 
   const allInBook = firstDeviation === null;
-  const preferredEntry =
-    lastMatchedRecord.arrivingEntries.find((e) => e.node !== null && e.comments.length > 0) ??
-    lastMatchedRecord.arrivingEntries.find((e) => e.node !== null) ??
-    lastMatchedRecord.arrivingEntries[0] ??
-    null;
+  const preferredEntry = pickPreferredEntry(lastMatchedRecord);
+  const lastAnyMatchEntry =
+    lastAnyMatchPly >= 0
+      ? matchedEntryByPly.get(lastAnyMatchPly) ?? null
+      : null;
 
   return {
     lastMatchedPly,
     allInBook,
     inBookPlySet,
     anyMatchPlySet,
+    matchedRecordByPly,
+    matchedEntryByPly,
+    firstReentryPly,
+    lastAnyMatchPly,
+    lastAnyMatchEntry,
+    lastAnyMatchComments: lastAnyMatchRecord
+      ? collectCommentsFromRecord(lastAnyMatchRecord)
+      : [],
     lastMatchedRecord,
     lastMatchedEntry: preferredEntry,
     lastMatchedComments: collectCommentsFromRecord(lastMatchedRecord),

@@ -1149,8 +1149,14 @@ export function parsePgnText(rawPgn: string, options: PgnImportOptions): PgnPars
             continue;
           }
 
-          // Normalize zero castling "0-0" / "0-0-0" -> "O-O" / "O-O-O"
+          // Normalize Unicode chess figurines (white/black) and zero castling ("0-0" / "0-0-0")
+          // strictly on the move notation passed to chess.move — never touching comments/headers.
           const normalizedSan = finalSan
+            .replace(/[♔♚]/g, 'K')
+            .replace(/[♕♛]/g, 'Q')
+            .replace(/[♖♜]/g, 'R')
+            .replace(/[♗♝]/g, 'B')
+            .replace(/[♘♞]/g, 'N')
             .replace(/^0-0-0/, 'O-O-O')
             .replace(/^0-0/, 'O-O');
 

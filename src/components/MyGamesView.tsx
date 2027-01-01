@@ -6,12 +6,12 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
   ChevronsRight,
   Copy,
+  Crosshair,
   ExternalLink,
   FlipVertical2,
   Plus,
@@ -36,7 +36,7 @@ import {
   parseUserGamesPgn,
   type RepertoireComparisonResult,
 } from '../lib/myGames';
-import { STANDARD_STARTING_FEN } from '../lib/chessUtils';
+import { normalizeFen, STANDARD_STARTING_FEN } from '../lib/chessUtils';
 
 interface MyGamesViewProps {
   games: MyGameRecord[];
@@ -50,27 +50,9 @@ interface MyGamesViewProps {
   onOpenRepertoirePosition: (line: ImportedLine, node: VariationNode | null) => void;
 }
 
-type ColorFilter = 'all' | 'w' | 'b';
 type ResultFilter = 'all' | '1-0' | '0-1' | '1/2-1/2';
-type TheoryFilter = 'all' | 'in_repertoire' | 'no_match';
-type GroupByMode = 'none' | 'event' | 'month' | 'eco';
 
 const PAGE_SIZE = 30;
-
-const SPANISH_MONTHS = [
-  'Enero',
-  'Febrero',
-  'Marzo',
-  'Abril',
-  'Mayo',
-  'Junio',
-  'Julio',
-  'Agosto',
-  'Septiembre',
-  'Octubre',
-  'Noviembre',
-  'Diciembre',
-];
 
 function formatMoveLabel(move: MyGameMove): string {
   return `${move.moveNumber}${move.turn === 'b' ? '...' : '.'} ${move.san}`;
@@ -86,35 +68,25 @@ function formatShortDate(raw: string): string {
   return `${m[3]}/${m[2]}/${m[1].slice(2)}`;
 }
 
-function getGameMonthGroup(raw: string): { key: string; label: string } {
-  const m = raw?.match(/^(\d{4})[.\-/](\d{2})/);
-  if (!m) return { key: '0000-00', label: 'Sin fecha' };
-  const year = m[1];
-  const monthIdx = Number.parseInt(m[2], 10) - 1;
-  const monthName = SPANISH_MONTHS[monthIdx];
-  if (!monthName) return { key: '0000-00', label: 'Sin fecha' };
-  return { key: `${year}-${m[2]}`, label: `${monthName} ${year}` };
+function getGameDateSortKey(raw: string): number {
+  const m = raw?.match(/^(\d{4})[.\-/](\d{2}|\?\?)[.\-/](\d{2}|\?\?)/);
+  if (!m) return 0;
+  const year = Number.parseInt(m[1], 10);
+  const month = m[2] === '??' ? 0 : Number.parseInt(m[2], 10);
+  const day = m[3] === '??' ? 0 : Number.parseInt(m[3], 10);
+  if (!Number.isFinite(year)) return 0;
+  return year * 10000 + (Number.isFinite(month) ? month : 0) * 100 + (Number.isFinite(day) ? day : 0);
 }
 
-function getGameGroupInfo(
-  g: MyGameRecord,
-  mode: Exclude<GroupByMode, 'none'>
-): { key: string; label: string } {
-  if (mode === 'event') {
-    const ev = g.event?.trim() || 'Sin evento';
-    return { key: `ev:${ev.toLowerCase()}`, label: ev };
-  }
-  if (mode === 'month') {
-    const info = getGameMonthGroup(g.date);
-    return { key: `mo:${info.key}`, label: info.label };
-  }
-  const eco = g.eco?.trim().toUpperCase();
-  if (!eco) return { key: 'eco:none', label: 'Sin ECO' };
-  const openingShort = g.opening?.trim();
-  return {
-    key: `eco:${eco}`,
-    label: openingShort ? `${eco} · ${openingShort}` : eco,
-  };
+function parseManualFenFilter(raw: string): string | null {
+  const trimmed = raw.trim().replace(/\s+/g, ' ');
+  if (!trimmed) return null;
+  const parts = trimmed.split(' ');
+  if (parts.length < 2) return null;
+  const ranks = parts[0].split('/');
+  if (ranks.length !== 8) return null;
+  if (parts[1] !== 'w' && parts[1] !== 'b') return null;
+  return normalizeFen(trimmed);
 }
 
 export function MyGamesView({
@@ -146,30 +118,22 @@ export function MyGamesView({
   const [isImporting, setIsImporting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Filter / search / grouping / pagination state
+  // Filter / search / position / pagination state
   const [searchQuery, setSearchQuery] = useState('');
-  const [colorFilter, setColorFilter] = useState<ColorFilter>('all');
   const [resultFilter, setResultFilter] = useState<ResultFilter>('all');
-  const [theoryFilter, setTheoryFilter] = useState<TheoryFilter>('all');
-  const [groupBy, setGroupBy] = useState<GroupByMode>('none');
+  const [positionFilterFen, setPositionFilterFen] = useState<string | null>(null);
+  const [positionFilterSource, setPositionFilterSource] = useState<'board' | 'manual' | null>(null);
+  const [showFenInput, setShowFenInput] = useState(false);
+  const [manualFenInput, setManualFenInput] = useState('');
+  const [fenInputError, setFenInputError] = useState<string | null>(null);
   const [visibleCount, setVisibleCount] = useState<number>(PAGE_SIZE);
-  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const activeMoveRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
-  }, [searchQuery, colorFilter, resultFilter, theoryFilter, groupBy]);
-
-  const toggleGroupCollapsed = useCallback((groupKey: string) => {
-    setCollapsedGroups((prev) => {
-      const next = new Set(prev);
-      if (next.has(groupKey)) next.delete(groupKey);
-      else next.add(groupKey);
-      return next;
-    });
-  }, []);
+  }, [searchQuery, resultFilter, positionFilterFen]);
 
   // Keep selectedGameId valid when games change
   useEffect(() => {
@@ -208,23 +172,52 @@ export function MyGamesView({
     return map;
   }, [games, repertoireIndex]);
 
+  // Index normalized 4-field FEN -> earliest stepIndex per game for instant transposition-aware position search
+  const positionsByGameId = useMemo(() => {
+    const map = new Map<string, Map<string, number>>();
+    for (const g of games) {
+      const fenMap = new Map<string, number>();
+      fenMap.set(normalizeFen(g.startingFen), -1);
+      for (let i = 0; i < g.moves.length; i++) {
+        const key = normalizeFen(g.moves[i].fenAfter);
+        if (!fenMap.has(key)) {
+          fenMap.set(key, i);
+        }
+      }
+      map.set(g.id, fenMap);
+    }
+    return map;
+  }, [games]);
+
+  const positionMatchPlyById = useMemo(() => {
+    if (!positionFilterFen) return null;
+    const matches = new Map<string, number>();
+    for (const g of games) {
+      const ply = positionsByGameId.get(g.id)?.get(positionFilterFen);
+      if (ply !== undefined) {
+        matches.set(g.id, ply);
+      }
+    }
+    return matches;
+  }, [games, positionsByGameId, positionFilterFen]);
+
+  // Flat list always ordered by most recent game date (fallback: importedAt)
+  const sortedGames = useMemo(() => {
+    return [...games].sort((a, b) => {
+      const dateDiff = getGameDateSortKey(b.date) - getGameDateSortKey(a.date);
+      if (dateDiff !== 0) return dateDiff;
+      return (Date.parse(b.importedAt) || 0) - (Date.parse(a.importedAt) || 0);
+    });
+  }, [games]);
+
   const filteredGames = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return games.filter((g) => {
-      if (colorFilter !== 'all') {
-        const c = effectiveColor(g);
-        if (c !== colorFilter) return false;
-      }
+    return sortedGames.filter((g) => {
       if (resultFilter !== 'all' && g.result !== resultFilter) {
         return false;
       }
-      if (theoryFilter !== 'all') {
-        const comp = comparisonsById.get(g.id);
-        const inRepertoire = Boolean(
-          comp && (comp.lastMatchedPly >= 0 || (comp.allInBook && g.moves.length > 0))
-        );
-        if (theoryFilter === 'in_repertoire' && !inRepertoire) return false;
-        if (theoryFilter === 'no_match' && inRepertoire) return false;
+      if (positionMatchPlyById && !positionMatchPlyById.has(g.id)) {
+        return false;
       }
       if (q) {
         const hay = `${g.white} ${g.black} ${g.event} ${g.eco ?? ''} ${g.opening ?? ''} ${g.date}`.toLowerCase();
@@ -232,49 +225,12 @@ export function MyGamesView({
       }
       return true;
     });
-  }, [games, searchQuery, colorFilter, resultFilter, theoryFilter, comparisonsById, effectiveColor]);
+  }, [sortedGames, searchQuery, resultFilter, positionMatchPlyById]);
 
   const visibleGames = useMemo(
     () => filteredGames.slice(0, visibleCount),
     [filteredGames, visibleCount]
   );
-
-  const groupedVisibleData = useMemo(() => {
-    if (groupBy === 'none') return null;
-
-    // Count total filtered games per group so header counts stay accurate across pagination
-    const totals = new Map<string, number>();
-    for (const g of filteredGames) {
-      const info = getGameGroupInfo(g, groupBy);
-      totals.set(info.key, (totals.get(info.key) ?? 0) + 1);
-    }
-
-    const groups: Array<{
-      key: string;
-      label: string;
-      totalCount: number;
-      games: MyGameRecord[];
-    }> = [];
-    const byKey = new Map<string, (typeof groups)[number]>();
-
-    for (const g of visibleGames) {
-      const info = getGameGroupInfo(g, groupBy);
-      let grp = byKey.get(info.key);
-      if (!grp) {
-        grp = {
-          key: info.key,
-          label: info.label,
-          totalCount: totals.get(info.key) ?? 1,
-          games: [],
-        };
-        byKey.set(info.key, grp);
-        groups.push(grp);
-      }
-      grp.games.push(g);
-    }
-
-    return groups;
-  }, [filteredGames, visibleGames, groupBy]);
 
   const activeGame = useMemo(
     () => (selectedGameId ? games.find((g) => g.id === selectedGameId) ?? null : null),
@@ -401,6 +357,13 @@ export function MyGamesView({
 
   const handleSelectGame = (game: MyGameRecord) => {
     setSelectedGameId(game.id);
+    if (positionMatchPlyById) {
+      const matchedStep = positionMatchPlyById.get(game.id);
+      if (matchedStep !== undefined) {
+        setStepIndex(matchedStep);
+        return;
+      }
+    }
     const comp = comparisonsById.get(game.id);
     // Jump nicely to the first deviation position (right before deviating) so user sees the comparison immediately
     if (comp?.firstDeviation) {
@@ -410,6 +373,32 @@ export function MyGamesView({
     } else {
       setStepIndex(-1);
     }
+  };
+
+  const handleFilterByCurrentPosition = () => {
+    const normalized = normalizeFen(currentFen);
+    setPositionFilterFen(normalized);
+    setPositionFilterSource('board');
+    setFenInputError(null);
+    setShowFenInput(false);
+  };
+
+  const handleApplyManualFen = () => {
+    const normalized = parseManualFenFilter(manualFenInput);
+    if (!normalized) {
+      setFenInputError('FEN inválido. Pega al menos el tablero y turno (ej. rnbq... w KQkq -).');
+      return;
+    }
+    setPositionFilterFen(normalized);
+    setPositionFilterSource('manual');
+    setFenInputError(null);
+    setShowFenInput(false);
+  };
+
+  const handleClearPositionFilter = () => {
+    setPositionFilterFen(null);
+    setPositionFilterSource(null);
+    setFenInputError(null);
   };
 
   const runPgnImport = async (rawText: string) => {
@@ -577,16 +566,16 @@ export function MyGamesView({
   const lichessUrl = `https://lichess.org/analysis/${currentFen.trim().replace(/\s+/g, '_')}`;
 
   return (
-    <main className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto bg-[#0F1115] lg:grid-cols-[310px_minmax(0,1fr)_350px] lg:overflow-hidden xl:grid-cols-[330px_minmax(0,1fr)_380px]">
+    <main className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto bg-[#0F1115] lg:grid-cols-[268px_minmax(0,1fr)_272px] lg:overflow-hidden xl:grid-cols-[284px_minmax(0,1fr)_292px]">
       {/* Left Sidebar: My Games Library & Import */}
-      <aside className="flex flex-col border-b border-white/[0.08] bg-[#15181E] lg:min-h-0 lg:border-r lg:border-b-0">
-        <div className="flex flex-col gap-3 border-b border-white/[0.08] p-4">
-          <div className="flex items-center justify-between gap-2">
-            <div>
-              <h1 className="font-serif text-[20px] font-semibold tracking-tight text-[#ECEEF2]">
+      <aside className="flex min-w-0 flex-col overflow-hidden border-b border-white/[0.08] bg-[#15181E] lg:min-h-0 lg:border-r lg:border-b-0">
+        <div className="flex min-w-0 flex-col gap-2.5 border-b border-white/[0.08] p-3">
+          <div className="flex min-w-0 items-center justify-between gap-2">
+            <div className="min-w-0">
+              <h1 className="font-serif text-[19px] font-semibold tracking-tight text-[#ECEEF2]">
                 Mis partidas
               </h1>
-              <p className="text-[11.5px] text-[#8F98AB]">
+              <p className="truncate text-[11px] text-[#8F98AB]">
                 {games.length} {games.length === 1 ? 'partida guardada' : 'partidas guardadas'} en IndexedDB
               </p>
             </div>
@@ -701,188 +690,238 @@ export function MyGamesView({
                 placeholder="Buscar rival, evento, ECO..."
                 className="min-w-0 flex-1 bg-transparent text-[12px] text-[#ECEEF2] placeholder:text-[#5E6778] focus:outline-none"
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="Limpiar búsqueda"
+                  className="text-[#6E7788] hover:text-[#ECEEF2]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
 
-            <div className="grid grid-cols-2 gap-1.5">
-              <select
-                value={colorFilter}
-                onChange={(e) => setColorFilter(e.target.value as ColorFilter)}
-                aria-label="Filtrar por color"
-                className="min-w-0 rounded-md border border-white/[0.08] bg-[#0F1115] px-2 py-1.5 text-[11.5px] text-[#C8D0DF] focus:border-[#C9A462]/60 focus:outline-none"
-              >
-                <option value="all">Color: Todas</option>
-                <option value="w">Mis Blancas</option>
-                <option value="b">Mis Negras</option>
-              </select>
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               <select
                 value={resultFilter}
                 onChange={(e) => setResultFilter(e.target.value as ResultFilter)}
                 aria-label="Filtrar por resultado"
-                className="min-w-0 rounded-md border border-white/[0.08] bg-[#0F1115] px-2 py-1.5 text-[11.5px] text-[#C8D0DF] focus:border-[#C9A462]/60 focus:outline-none"
+                className="min-w-[100px] flex-1 rounded-md border border-white/[0.08] bg-[#0F1115] px-2 py-1.5 text-[11px] text-[#C8D0DF] focus:border-[#C9A462]/60 focus:outline-none"
               >
                 <option value="all">Resultado: Todos</option>
                 <option value="1-0">1-0 (Blancas)</option>
                 <option value="0-1">0-1 (Negras)</option>
                 <option value="1/2-1/2">½-½ (Tablas)</option>
               </select>
-              <select
-                value={theoryFilter}
-                onChange={(e) => setTheoryFilter(e.target.value as TheoryFilter)}
-                aria-label="Filtrar por teoría"
-                className="min-w-0 rounded-md border border-white/[0.08] bg-[#0F1115] px-2 py-1.5 text-[11.5px] text-[#C8D0DF] focus:border-[#C9A462]/60 focus:outline-none"
+
+              <button
+                type="button"
+                onClick={handleFilterByCurrentPosition}
+                title="Filtrar partidas que alcancen la posición actual del tablero (incluye transposiciones)"
+                className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1.5 text-[11px] font-medium transition-colors ${
+                  positionFilterSource === 'board' && positionFilterFen === normalizeFen(currentFen)
+                    ? 'border-[#C9A462]/65 bg-[#C9A462]/18 text-[#F4EBD7]'
+                    : 'border-white/[0.08] bg-[#0F1115] text-[#C8D0DF] hover:border-[#C9A462]/45 hover:text-[#ECEEF2]'
+                }`}
               >
-                <option value="all">Teoría: Todas</option>
-                <option value="in_repertoire">En repertorio</option>
-                <option value="no_match">Sin coincidencia</option>
-              </select>
-              <select
-                value={groupBy}
-                onChange={(e) => {
-                  setGroupBy(e.target.value as GroupByMode);
-                  setCollapsedGroups(new Set());
+                <Crosshair className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                Posición actual
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setShowFenInput((v) => !v);
+                  setFenInputError(null);
                 }}
-                aria-label="Agrupar partidas"
-                className="min-w-0 rounded-md border border-white/[0.08] bg-[#0F1115] px-2 py-1.5 text-[11.5px] text-[#C8D0DF] focus:border-[#C9A462]/60 focus:outline-none"
+                title="Buscar partidas por un FEN pegado manualmente"
+                className={`shrink-0 rounded-md border px-2 py-1.5 font-mono text-[11px] font-medium transition-colors ${
+                  showFenInput || positionFilterSource === 'manual'
+                    ? 'border-[#C9A462]/65 bg-[#C9A462]/18 text-[#F4EBD7]'
+                    : 'border-white/[0.08] bg-[#0F1115] text-[#9BA3B4] hover:border-[#C9A462]/45 hover:text-[#ECEEF2]'
+                }`}
               >
-                <option value="none">Sin agrupar</option>
-                <option value="event">Evento / Torneo</option>
-                <option value="month">Mes</option>
-                <option value="eco">Apertura (ECO)</option>
-              </select>
+                FEN
+              </button>
+            </div>
+
+            {showFenInput && (
+              <div className="flex flex-col gap-1.5 rounded-md border border-[#C9A462]/25 bg-[#101319] p-2">
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={manualFenInput}
+                    onChange={(e) => {
+                      setManualFenInput(e.target.value);
+                      if (fenInputError) setFenInputError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleApplyManualFen();
+                    }}
+                    placeholder="Pega un FEN..."
+                    aria-label="FEN para buscar partidas"
+                    className="min-w-0 flex-1 rounded border border-white/[0.1] bg-[#0B0D11] px-2 py-1 font-mono text-[11px] text-[#DFE3EC] placeholder:text-[#555E70] focus:border-[#C9A462]/60 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleApplyManualFen}
+                    className="shrink-0 rounded bg-[#C9A462] px-2.5 py-1 text-[11px] font-semibold text-[#111419] transition-colors hover:bg-[#D7B577]"
+                  >
+                    Buscar
+                  </button>
+                </div>
+                {fenInputError && (
+                  <p className="text-[10.5px] text-[#F29AA1]">{fenInputError}</p>
+                )}
+              </div>
+            )}
+
+            {positionFilterFen && (
+              <div className="flex items-center justify-between gap-2 rounded-md border border-[#5FB88A]/35 bg-[#5FB88A]/10 px-2.5 py-1.5 text-[11px] text-[#9ED8B9]">
+                <div className="min-w-0 flex-1 truncate">
+                  <span className="font-semibold">
+                    {positionFilterSource === 'board' ? 'Posición actual' : 'FEN filtrado'}:
+                  </span>{' '}
+                  <span className="font-mono text-[10.5px] opacity-85">
+                    {positionFilterFen}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleClearPositionFilter}
+                  aria-label="Quitar filtro de posición"
+                  title="Quitar filtro de posición"
+                  className="inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-[#ECEEF2] transition-colors hover:bg-white/[0.1]"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                  Quitar
+                </button>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between text-[11px] text-[#8F98AB]">
+              <span>
+                {filteredGames.length === games.length
+                  ? `${games.length} ${games.length === 1 ? 'partida' : 'partidas'}`
+                  : `${filteredGames.length} de ${games.length} ${games.length === 1 ? 'partida encontrada' : 'partidas encontradas'}`}
+              </span>
+              {(searchQuery || resultFilter !== 'all' || positionFilterFen) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setResultFilter('all');
+                    handleClearPositionFilter();
+                  }}
+                  className="text-[#C9A462] hover:underline"
+                >
+                  Limpiar filtros
+                </button>
+              )}
             </div>
           </div>
         </div>
 
-        {/* Games List */}
+        {/* Games List (flat, most recent first) */}
         <div className="study-scroll flex-1 overflow-y-auto p-2">
           {filteredGames.length === 0 ? (
             <p className="px-3 py-8 text-center text-[12.5px] text-[#7E8799]">
               {games.length === 0
                 ? 'Aún no has guardado partidas. Pega un PGN o sube un archivo .pgn arriba.'
-                : 'Ninguna partida coincide con los filtros actuales.'}
+                : positionFilterFen
+                  ? 'Ninguna partida alcanza la posición filtrada.'
+                  : 'Ninguna partida coincide con los filtros actuales.'}
             </p>
           ) : (
             <div className="flex flex-col gap-1">
-              {(() => {
-                const renderCompactRow = (g: MyGameRecord) => {
-                  const isSelected = g.id === selectedGameId;
-                  const comp = comparisonsById.get(g.id);
-                  const c = effectiveColor(g);
-                  const shortDate = formatShortDate(g.date);
-                  const hasMatch = Boolean(comp && comp.lastMatchedPly >= 0);
-                  const matchedMoveLabel = hasMatch
-                    ? `Libro j.${g.moves[comp!.lastMatchedPly].moveNumber}`
-                    : comp?.allInBook && g.moves.length > 0
-                      ? 'En libro'
-                      : 'Sin coincidencia';
+              {visibleGames.map((g) => {
+                const isSelected = g.id === selectedGameId;
+                const comp = comparisonsById.get(g.id);
+                const c = effectiveColor(g);
+                const shortDate = formatShortDate(g.date);
+                const matchedStep = positionMatchPlyById?.get(g.id);
+                const matchedMoveObj =
+                  matchedStep !== undefined && matchedStep >= 0 ? g.moves[matchedStep] : null;
+                const hasMatch = Boolean(comp && comp.lastMatchedPly >= 0);
+                const secondaryLabel =
+                  matchedStep !== undefined
+                    ? matchedMoveObj
+                      ? `Pos. ${matchedMoveObj.moveNumber}${matchedMoveObj.turn === 'b' ? '...' : '.'}${matchedMoveObj.san}`
+                      : 'Pos. inicial'
+                    : hasMatch
+                      ? `Libro j.${g.moves[comp!.lastMatchedPly].moveNumber}`
+                      : comp?.allInBook && g.moves.length > 0
+                        ? 'En libro'
+                        : 'Sin coincidencia';
 
-                  return (
-                    <button
-                      key={g.id}
-                      type="button"
-                      onClick={() => {
-                        handleSelectGame(g);
-                        setConfirmDeleteId(null);
-                      }}
-                      className={`flex w-full flex-col gap-0.5 rounded-md border px-2.5 py-1.5 text-left transition-colors ${
-                        isSelected
-                          ? 'border-[#C9A462]/65 bg-[#C9A462]/14'
-                          : 'border-white/[0.06] bg-[#1A1E26] hover:border-white/[0.16] hover:bg-[#1E232D]'
-                      }`}
-                    >
-                      {/* Line 1: Players + compact result badge */}
-                      <div className="flex min-w-0 items-center justify-between gap-2">
-                        <div className="min-w-0 flex-1 truncate text-[12px] leading-tight">
-                          <span
-                            className={
-                              c === 'w' ? 'font-semibold text-[#F4EBD7]' : 'text-[#D8DEE9]'
-                            }
-                          >
-                            {g.white}
-                          </span>
-                          <span className="mx-1 text-[#5E6778]">vs</span>
-                          <span
-                            className={
-                              c === 'b' ? 'font-semibold text-[#F4EBD7]' : 'text-[#D8DEE9]'
-                            }
-                          >
-                            {g.black}
-                          </span>
-                        </div>
-                        <span className="shrink-0 rounded border border-white/[0.1] bg-[#111419] px-1.5 py-0.5 font-mono text-[10.5px] font-semibold leading-none tabular-nums text-[#ECEEF2]">
-                          {formatCompactResult(g.result)}
-                        </span>
-                      </div>
-
-                      {/* Line 2: ECO · date · short theory summary */}
-                      <div className="flex min-w-0 items-center gap-1.5 truncate text-[10.5px] leading-tight text-[#8F98AB]">
-                        {g.eco && (
-                          <>
-                            <span className="shrink-0 font-mono text-[#C9A462]">{g.eco}</span>
-                            <span className="text-[#4F5666]" aria-hidden="true">·</span>
-                          </>
-                        )}
-                        {shortDate && (
-                          <>
-                            <span className="shrink-0 font-mono tabular-nums">{shortDate}</span>
-                            <span className="text-[#4F5666]" aria-hidden="true">·</span>
-                          </>
-                        )}
+                return (
+                  <button
+                    key={g.id}
+                    type="button"
+                    onClick={() => {
+                      handleSelectGame(g);
+                      setConfirmDeleteId(null);
+                    }}
+                    className={`flex w-full flex-col gap-0.5 rounded-md border px-2.5 py-1.5 text-left transition-colors ${
+                      isSelected
+                        ? 'border-[#C9A462]/65 bg-[#C9A462]/14'
+                        : 'border-white/[0.06] bg-[#1A1E26] hover:border-white/[0.16] hover:bg-[#1E232D]'
+                    }`}
+                  >
+                    {/* Line 1: Players + compact result badge */}
+                    <div className="flex min-w-0 items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1 truncate text-[12px] leading-tight">
                         <span
-                          className={`truncate ${
-                            hasMatch || (comp?.allInBook && g.moves.length > 0)
-                              ? 'text-[#8ED0AC]'
-                              : 'text-[#7E8799]'
-                          }`}
+                          className={
+                            c === 'w' ? 'font-semibold text-[#F4EBD7]' : 'text-[#D8DEE9]'
+                          }
                         >
-                          {matchedMoveLabel}
+                          {g.white}
+                        </span>
+                        <span className="mx-1 text-[#5E6778]">vs</span>
+                        <span
+                          className={
+                            c === 'b' ? 'font-semibold text-[#F4EBD7]' : 'text-[#D8DEE9]'
+                          }
+                        >
+                          {g.black}
                         </span>
                       </div>
-                    </button>
-                  );
-                };
+                      <span className="shrink-0 rounded border border-white/[0.1] bg-[#111419] px-1.5 py-0.5 font-mono text-[10.5px] font-semibold leading-none tabular-nums text-[#ECEEF2]">
+                        {formatCompactResult(g.result)}
+                      </span>
+                    </div>
 
-                if (groupedVisibleData) {
-                  return groupedVisibleData.map((grp) => {
-                    const isCollapsed = collapsedGroups.has(grp.key);
-                    return (
-                      <div
-                        key={grp.key}
-                        className="overflow-hidden rounded-md border border-white/[0.07] bg-[#12151B]"
+                    {/* Line 2: ECO · date · position/theory summary */}
+                    <div className="flex min-w-0 items-center gap-1.5 truncate text-[10.5px] leading-tight text-[#8F98AB]">
+                      {g.eco && (
+                        <>
+                          <span className="shrink-0 font-mono text-[#C9A462]">{g.eco}</span>
+                          <span className="text-[#4F5666]" aria-hidden="true">·</span>
+                        </>
+                      )}
+                      {shortDate && (
+                        <>
+                          <span className="shrink-0 font-mono tabular-nums">{shortDate}</span>
+                          <span className="text-[#4F5666]" aria-hidden="true">·</span>
+                        </>
+                      )}
+                      <span
+                        className={`truncate ${
+                          matchedStep !== undefined ||
+                          hasMatch ||
+                          (comp?.allInBook && g.moves.length > 0)
+                            ? 'text-[#8ED0AC]'
+                            : 'text-[#7E8799]'
+                        }`}
                       >
-                        <button
-                          type="button"
-                          onClick={() => toggleGroupCollapsed(grp.key)}
-                          aria-expanded={!isCollapsed}
-                          className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left transition-colors hover:bg-white/[0.04]"
-                        >
-                          <span className="min-w-0 flex-1 truncate text-[11.5px] font-semibold text-[#D8DEE9]">
-                            {grp.label}
-                          </span>
-                          <span className="flex shrink-0 items-center gap-1.5">
-                            <span className="font-mono text-[10.5px] tabular-nums text-[#C9A462]">
-                              {grp.totalCount}
-                            </span>
-                            <ChevronDown
-                              className={`h-3.5 w-3.5 text-[#7E8799] transition-transform ${
-                                isCollapsed ? '-rotate-90' : ''
-                              }`}
-                              aria-hidden="true"
-                            />
-                          </span>
-                        </button>
-                        {!isCollapsed && (
-                          <div className="flex flex-col gap-1 border-t border-white/[0.06] p-1.5">
-                            {grp.games.map(renderCompactRow)}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  });
-                }
-
-                return visibleGames.map(renderCompactRow);
-              })()}
+                        {secondaryLabel}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
 
               {filteredGames.length > visibleCount && (
                 <button
@@ -899,8 +938,8 @@ export function MyGamesView({
       </aside>
 
       {/* Center Column: Board Viewer */}
-      <section className="flex min-h-0 flex-col items-center justify-center px-4 py-5 lg:overflow-y-auto lg:px-8">
-        <div className="flex w-full max-w-[660px] flex-col gap-3">
+      <section className="flex min-h-0 min-w-0 flex-col items-center justify-center px-3 py-3 lg:overflow-y-auto lg:px-5">
+        <div className="flex w-full max-w-[min(720px,calc(100vh-195px))] flex-col gap-2">
           {/* Header status + active game color & delete controls */}
           <div className="flex min-h-[28px] flex-wrap items-center justify-between gap-2 text-[12.5px]">
             {activeGame ? (
@@ -1026,7 +1065,7 @@ export function MyGamesView({
           )}
 
           {/* Chessboard */}
-          <div className="relative mx-auto aspect-square w-full max-w-[min(620px,calc(100vh-235px))] overflow-hidden rounded-[6px] border border-white/[0.12] bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)]">
+          <div className="relative mx-auto aspect-square w-full max-w-[min(720px,calc(100vh-195px))] overflow-hidden rounded-[6px] border border-white/[0.12] bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)]">
             <Chessboard
               options={{
                 id: 'my-games-board',
@@ -1057,7 +1096,7 @@ export function MyGamesView({
           </div>
 
           {/* Transport Controls */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
             <div className="flex items-center gap-1">
               <button
                 type="button"
@@ -1065,7 +1104,7 @@ export function MyGamesView({
                 onClick={() => setStepIndex(-1)}
                 title="Inicio (Home)"
                 aria-label="Ir al inicio"
-                className="flex h-9 w-9 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#C8D0DF] transition-colors hover:bg-[#20242E] disabled:opacity-35"
+                className="flex h-8 w-8 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#C8D0DF] transition-colors hover:bg-[#20242E] disabled:opacity-35"
               >
                 <ChevronsLeft className="h-4 w-4" />
               </button>
@@ -1075,7 +1114,7 @@ export function MyGamesView({
                 onClick={() => setStepIndex((i) => Math.max(-1, i - 1))}
                 title="Jugada anterior (←)"
                 aria-label="Jugada anterior"
-                className="flex h-9 w-11 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#C8D0DF] transition-colors hover:bg-[#20242E] disabled:opacity-35"
+                className="flex h-8 w-10 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#C8D0DF] transition-colors hover:bg-[#20242E] disabled:opacity-35"
               >
                 <ChevronLeft className="h-4 w-4" />
               </button>
@@ -1089,7 +1128,7 @@ export function MyGamesView({
                 }
                 title="Jugada siguiente (→)"
                 aria-label="Jugada siguiente"
-                className="flex h-9 w-11 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#C8D0DF] transition-colors hover:bg-[#20242E] disabled:opacity-35"
+                className="flex h-8 w-10 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#C8D0DF] transition-colors hover:bg-[#20242E] disabled:opacity-35"
               >
                 <ChevronRight className="h-4 w-4" />
               </button>
@@ -1099,7 +1138,7 @@ export function MyGamesView({
                 onClick={() => activeGame && setStepIndex(activeGame.moves.length - 1)}
                 title="Final de la partida (End)"
                 aria-label="Ir al final"
-                className="flex h-9 w-9 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#C8D0DF] transition-colors hover:bg-[#20242E] disabled:opacity-35"
+                className="flex h-8 w-8 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#C8D0DF] transition-colors hover:bg-[#20242E] disabled:opacity-35"
               >
                 <ChevronsRight className="h-4 w-4" />
               </button>
@@ -1111,7 +1150,7 @@ export function MyGamesView({
                 onClick={() => setOrientation((o) => (o === 'white' ? 'black' : 'white'))}
                 title="Invertir tablero (F)"
                 aria-label="Invertir tablero"
-                className="flex h-9 w-9 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#9BA3B4] transition-colors hover:bg-[#20242E] hover:text-[#ECEEF2]"
+                className="flex h-8 w-8 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#9BA3B4] transition-colors hover:bg-[#20242E] hover:text-[#ECEEF2]"
               >
                 <FlipVertical2 className="h-4 w-4" />
               </button>
@@ -1119,7 +1158,7 @@ export function MyGamesView({
                 type="button"
                 onClick={() => void handleCopyFen()}
                 title="Copiar FEN de la posición actual"
-                className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.08] bg-[#161920] px-2.5 text-[12px] font-medium text-[#9BA3B4] transition-colors hover:bg-[#20242E] hover:text-[#ECEEF2]"
+                className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.08] bg-[#161920] px-2.5 text-[11.5px] font-medium text-[#9BA3B4] transition-colors hover:bg-[#20242E] hover:text-[#ECEEF2]"
               >
                 {copiedFen ? (
                   <>
@@ -1138,7 +1177,7 @@ export function MyGamesView({
                 target="_blank"
                 rel="noopener noreferrer"
                 title="Abrir esta posición en el análisis de Lichess"
-                className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.08] bg-[#161920] px-2.5 text-[12px] font-medium text-[#9BA3B4] transition-colors hover:border-[#C9A462]/45 hover:bg-[#20242E] hover:text-[#ECEEF2]"
+                className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.08] bg-[#161920] px-2.5 text-[11.5px] font-medium text-[#9BA3B4] transition-colors hover:border-[#C9A462]/45 hover:bg-[#20242E] hover:text-[#ECEEF2]"
               >
                 <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                 <span className="hidden sm:inline">Abrir en Lichess</span>
@@ -1149,12 +1188,12 @@ export function MyGamesView({
       </section>
 
       {/* Right Panel: Repertoire Comparison Summary + Move List */}
-      <aside className="flex min-h-0 flex-col border-t border-white/[0.08] bg-[#15181E] lg:border-t-0 lg:border-l">
+      <aside className="flex min-h-0 min-w-0 flex-col overflow-hidden border-t border-white/[0.08] bg-[#15181E] lg:border-t-0 lg:border-l">
         {/* Repertoire Comparison Summary */}
-        <div className="study-scroll max-h-[54%] overflow-y-auto border-b border-white/[0.08] p-4">
-          <div className="flex items-center gap-2 text-[#C9A462]">
+        <div className="study-scroll max-h-[54%] min-w-0 overflow-y-auto overflow-x-hidden break-words border-b border-white/[0.08] p-3">
+          <div className="flex min-w-0 items-center gap-2 text-[#C9A462]">
             <BookOpen className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <h2 className="text-[12px] font-semibold uppercase tracking-[0.08em]">
+            <h2 className="min-w-0 break-words text-[11.5px] font-semibold uppercase tracking-[0.07em]">
               Comparación con repertorio
             </h2>
           </div>
@@ -1272,57 +1311,139 @@ export function MyGamesView({
                 </div>
               )}
 
-              {/* Jump straight to Estudio at the matched chapter/variation */}
-              {activeComparison.lastMatchedEntry && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    onOpenRepertoirePosition(
-                      activeComparison.lastMatchedEntry!.line,
-                      activeComparison.lastMatchedEntry!.node
-                    )
-                  }
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#C9A462] px-3 py-2 text-[12.5px] font-semibold text-[#111419] transition-colors hover:bg-[#D7B577]"
-                >
-                  <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
-                  Ir a esta posición en el repertorio
-                </button>
-              )}
-
-              {/* Chapter comments at the last matched position */}
-              {activeComparison.lastMatchedComments.length > 0 && (
-                <div className="flex flex-col gap-1.5">
-                  <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#9BA3B4]">
-                    Comentarios del capítulo
-                  </span>
-                  {activeComparison.lastMatchedComments.slice(0, 4).map((c, idx) => (
-                    <div
-                      key={idx}
-                      className="rounded-md border border-white/[0.08] bg-[#1A1E26] px-3 py-2 text-[12px] leading-relaxed text-[#D8DEE9]"
-                    >
-                      <p className="mb-1 text-[10.5px] font-medium text-[#C9A462]">
-                        {c.sourceLabel} · {c.chapterLabel}
-                        {c.pageLabel ? ` · ${c.pageLabel}` : ''}
-                      </p>
-                      <p className="whitespace-pre-wrap">{c.text}</p>
+              {/* Transposition re-entry card when game returns to repertoire after deviating */}
+              {activeComparison.firstReentryPly !== null &&
+                activeGame.moves[activeComparison.firstReentryPly] && (
+                  <div className="flex flex-col gap-1.5 rounded-md border border-[#7DA2D6]/35 bg-[#7DA2D6]/[0.09] p-3 text-[12px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[#A9C4EA]">
+                        Vuelve por transposición
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setStepIndex(activeComparison.firstReentryPly!)}
+                        className="shrink-0 rounded border border-white/[0.12] bg-[#161920] px-2 py-0.5 text-[10.5px] font-medium text-[#ECEEF2] hover:bg-[#232833]"
+                      >
+                        Ver en tablero
+                      </button>
                     </div>
-                  ))}
-                </div>
-              )}
+                    <p className="text-[11.5px] text-[#C8D7EC]">
+                      Regresa al repertorio en{' '}
+                      <span className="font-mono font-semibold text-[#ECEEF2]">
+                        {formatMoveLabel(activeGame.moves[activeComparison.firstReentryPly])}
+                      </span>
+                      {activeComparison.lastAnyMatchPly > activeComparison.firstReentryPly &&
+                        activeGame.moves[activeComparison.lastAnyMatchPly] && (
+                          <>
+                            {' '}
+                            (última coincidencia:{' '}
+                            <span className="font-mono font-semibold text-[#ECEEF2]">
+                              {formatMoveLabel(activeGame.moves[activeComparison.lastAnyMatchPly])}
+                            </span>
+                            )
+                          </>
+                        )}
+                      .
+                    </p>
+                    {activeComparison.lastAnyMatchEntry && (
+                      <p className="text-[11px] text-[#9EB7DB]">
+                        {activeComparison.lastAnyMatchEntry.source.shortLabel ||
+                          activeComparison.lastAnyMatchEntry.source.title}{' '}
+                        · {activeComparison.lastAnyMatchEntry.effectiveChapter}
+                        {activeComparison.lastAnyMatchEntry.effectivePage
+                          ? ` (${activeComparison.lastAnyMatchEntry.effectivePage})`
+                          : ''}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+              {/* Jump straight to Estudio: prioritize currently viewed matched position, else furthest transposition/match */}
+              {(() => {
+                const currentStepEntry =
+                  stepIndex >= 0
+                    ? activeComparison.matchedEntryByPly.get(stepIndex) ?? null
+                    : null;
+                const hasPostDeviationTransposition =
+                  activeComparison.lastAnyMatchEntry !== null &&
+                  activeComparison.lastAnyMatchPly > activeComparison.lastMatchedPly;
+                const targetEntry =
+                  currentStepEntry ??
+                  (hasPostDeviationTransposition
+                    ? activeComparison.lastAnyMatchEntry
+                    : activeComparison.lastMatchedEntry);
+
+                if (!targetEntry) return null;
+
+                const isCurrentViewMatch = Boolean(currentStepEntry);
+                const buttonLabel = isCurrentViewMatch
+                  ? `Ir a ${formatMoveLabel(activeGame.moves[stepIndex])} en el repertorio`
+                  : hasPostDeviationTransposition
+                    ? 'Ir a la transposición en el repertorio'
+                    : 'Ir a esta posición en el repertorio';
+
+                return (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenRepertoirePosition(targetEntry.line, targetEntry.node)
+                    }
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#C9A462] px-3 py-2 text-[12px] font-semibold text-[#111419] transition-colors hover:bg-[#D7B577]"
+                  >
+                    <ArrowUpRight className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span className="truncate">{buttonLabel}</span>
+                  </button>
+                );
+              })()}
+
+              {/* Chapter comments at the matched transposition or last in-book position */}
+              {(() => {
+                const commentsToShow =
+                  activeComparison.lastAnyMatchPly > activeComparison.lastMatchedPly &&
+                  activeComparison.lastAnyMatchComments.length > 0
+                    ? activeComparison.lastAnyMatchComments
+                    : activeComparison.lastMatchedComments;
+
+                if (commentsToShow.length === 0) return null;
+
+                return (
+                  <div className="flex flex-col gap-1.5">
+                    <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#9BA3B4]">
+                      Comentarios del capítulo
+                    </span>
+                    {commentsToShow.slice(0, 4).map((c, idx) => (
+                      <div
+                        key={idx}
+                        className="rounded-md border border-white/[0.08] bg-[#1A1E26] px-3 py-2 text-[12px] leading-relaxed text-[#D8DEE9]"
+                      >
+                        <p className="mb-1 text-[10.5px] font-medium text-[#C9A462]">
+                          {c.sourceLabel} · {c.chapterLabel}
+                          {c.pageLabel ? ` · ${c.pageLabel}` : ''}
+                        </p>
+                        <p className="whitespace-pre-wrap break-words">{c.text}</p>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
             </div>
           )}
         </div>
 
         {/* Clickable Move List with Repertoire & Deviation highlighting */}
-        <div className="flex min-h-0 flex-1 flex-col">
-          <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-2.5">
-            <h2 className="text-[12px] font-semibold uppercase tracking-[0.08em] text-[#9BA3B4]">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          <div className="flex min-w-0 items-center justify-between gap-2 border-b border-white/[0.06] px-3 py-2">
+            <h2 className="text-[11.5px] font-semibold uppercase tracking-[0.07em] text-[#9BA3B4]">
               Jugadas
             </h2>
-            <div className="flex items-center gap-2 text-[10.5px]">
+            <div className="flex shrink-0 items-center gap-2 text-[10px]">
               <span className="inline-flex items-center gap-1 text-[#8ED0AC]">
                 <span className="h-2 w-2 rounded-full bg-[#5FB88A]" aria-hidden="true" />
                 Libro
+              </span>
+              <span className="inline-flex items-center gap-1 text-[#A9C4EA]">
+                <span className="h-2 w-2 rounded-full bg-[#7DA2D6]" aria-hidden="true" />
+                Transp.
               </span>
               <span className="inline-flex items-center gap-1 text-[#F29AA1]">
                 <span className="h-2 w-2 rounded-full bg-[#E06C75]" aria-hidden="true" />
@@ -1331,7 +1452,7 @@ export function MyGamesView({
             </div>
           </div>
 
-          <div className="study-scroll flex-1 overflow-y-auto px-2 py-2">
+          <div className="study-scroll min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-2 py-2">
             {!activeGame || moveRows.length === 0 ? (
               <p className="px-2 py-4 text-center text-[12px] text-[#6E7788]">
                 Las jugadas aparecerán aquí.
@@ -1348,6 +1469,8 @@ export function MyGamesView({
                       if (!m) return <span key={idx} />;
                       const isActive = m.plyIndex === stepIndex;
                       const isInBook = activeComparison?.inBookPlySet.has(m.plyIndex) ?? false;
+                      const isTranspositionReentry =
+                        !isInBook && (activeComparison?.anyMatchPlySet.has(m.plyIndex) ?? false);
                       const isDeviation =
                         activeComparison?.firstDeviation?.plyIndex === m.plyIndex;
 
@@ -1357,20 +1480,27 @@ export function MyGamesView({
                           ref={isActive ? activeMoveRef : undefined}
                           type="button"
                           onClick={() => setStepIndex(m.plyIndex)}
-                          className={`flex items-center justify-between rounded px-2 py-1 text-left transition-colors ${
+                          className={`flex min-w-0 items-center justify-between rounded px-2 py-1 text-left transition-colors ${
                             isActive
                               ? 'bg-[#C9A462]/28 font-semibold text-[#F4EBD7] ring-1 ring-[#C9A462]/60'
                               : isDeviation
                                 ? 'bg-[#E06C75]/16 text-[#F29AA1] hover:bg-[#E06C75]/24'
-                                : isInBook
-                                  ? 'bg-[#5FB88A]/10 text-[#9ED8B9] hover:bg-[#5FB88A]/18'
-                                  : 'text-[#C8D0DF] hover:bg-white/[0.05]'
+                                : isTranspositionReentry
+                                  ? 'bg-[#7DA2D6]/14 text-[#A9C4EA] hover:bg-[#7DA2D6]/22'
+                                  : isInBook
+                                    ? 'bg-[#5FB88A]/10 text-[#9ED8B9] hover:bg-[#5FB88A]/18'
+                                    : 'text-[#C8D0DF] hover:bg-white/[0.05]'
                           }`}
                         >
-                          <span>{m.san}</span>
+                          <span className="truncate">{m.san}</span>
                           {isDeviation && (
-                            <span className="ml-1 rounded border border-[#E06C75]/45 bg-[#E06C75]/20 px-1 text-[9.5px] font-semibold text-[#F29AA1]">
+                            <span className="ml-1 shrink-0 rounded border border-[#E06C75]/45 bg-[#E06C75]/20 px-1 text-[9px] font-semibold text-[#F29AA1]">
                               Desv.
+                            </span>
+                          )}
+                          {isTranspositionReentry && (
+                            <span className="ml-1 shrink-0 rounded border border-[#7DA2D6]/45 bg-[#7DA2D6]/20 px-1 text-[9px] font-semibold text-[#A9C4EA]">
+                              Transp.
                             </span>
                           )}
                         </button>

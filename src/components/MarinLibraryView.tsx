@@ -743,8 +743,6 @@ export function MarinLibraryView({
 
     try {
       const result = await transcribePdfPagesWithVision(activePdfBuffer, pageNumbers, {
-        scale: 1.4,
-        quality: 0.75,
         mimeType: 'image/jpeg',
         bookTitle: selectedBook.title,
         bookVolume: selectedBook.volume,

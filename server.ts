@@ -27,15 +27,23 @@ export const VISION_SYSTEM_INSTRUCTION = `Eres un transcriptor literal de págin
 
 export const VISION_TRANSCRIPTION_PROMPT = `Transcribe las páginas a PGN plano en SAN inglés (K, Q, R, B, N; enroques O-O / O-O-O).
 
+Equivalencia de figurines (aplicar EXCLUSIVAMENTE a la notación de jugadas, NUNCA a comentarios ni texto explicativo):
+- ♔ / ♚ → K
+- ♕ / ♛ → Q
+- ♖ / ♜ → R
+- ♗ / ♝ → B
+- ♘ / ♞ → N
+
 Reglas:
 - Lee columna izquierda de arriba abajo y luego columna derecha.
 - Ignora diagramas, coordenadas y números de página en márgenes.
 - Conserva etiquetas (A1, A12, B...) y comentarios literales entre {...} (sustituye llaves internas por paréntesis).
-- Variantes RAV (...): colócalas SIEMPRE después de la jugada principal del mismo turno y color. Si se mencionan solo en prosa, déjalas dentro de {...}. Nunca uses paréntesis vacíos ().
+- Variantes RAV (...): colócalas SIEMPRE después de la jugada principal del mismo turno y color. Si se mencionan solo en prosa, déjalas dentro de {...}. Nunca uses paréntesis vacíos (). Ejemplo: 12. d4 exd4 (12... Nbd7 13. Be2) 13. cxd4
 - Partidas ilustrativas o fragmentos desde otra posición: enciérralos completos dentro de {...}.
 - Si una nueva sección (A2, A3, B, C...) reinicia desde 1. c4, cierra la anterior con "*" y abre nueva partida con [Event "..."] y [Result "*"] en líneas separadas.
 - Símbolos !, ?, !?, ?!, !!, ?? pegados a la jugada; +=, ±, =+, ∓, +-, -+, =, ∞ y N como glifos o dentro de {...}.
 - Si una jugada es ilegible, escribe exactamente [?].
+- Fidelidad literal al libro: no corrijas, completes ni deduzcas jugadas que no se puedan leer.
 - Salida OBLIGATORIA: solo PGN plano limpio, sin backticks (\`\`\`), sin Markdown, sin JSON y sin texto fuera de {...}.`;
 
 const VISION_HEADER_LINE_REGEX = /^\[\s*[A-Za-z0-9_]+\s+"(?:\\.|[^"\\])*"\s*\]\s*$/;
@@ -68,7 +76,10 @@ function findFirstResultOutsideComments(line: string): { endIndex: number; remai
   return null;
 }
 
-function stripMarkdownFences(raw: string): string {
+const VISION_PGN_CONTINUATION_REGEX =
+  /^(?:\{|;|\(|\d+\.+(?:\s|$|[A-Za-z♔♕♖♗♘♚♛♜♝♞O0]))/;
+
+export function stripMarkdownFences(raw: string): string {
   const rawLines = raw
     .replace(/^\uFEFF/, '')
     .replace(/\r\n/g, '\n')
@@ -142,9 +153,14 @@ function stripMarkdownFences(raw: string): string {
       continue;
     }
 
-    // Drop everything after a closing result token until a new [Event ...] header
+    // After a result token, drop trailing chatter but preserve genuine PGN continuations
+    // (comments, RAV variations, or numbered moves from an unbraced illustrative game)
     if (awaitingNextEventAfterResult) {
-      continue;
+      if (!VISION_CHATTER_PREFIX_REGEX.test(trimmed) && VISION_PGN_CONTINUATION_REGEX.test(trimmed)) {
+        awaitingNextEventAfterResult = false;
+      } else {
+        continue;
+      }
     }
 
     // Drop conversational leaks outside {...} comments (even if they cite move numbers)
@@ -152,14 +168,19 @@ function stripMarkdownFences(raw: string): string {
       continue;
     }
 
-    // Cut invalid trailing text after *, 1-0, 0-1, or 1/2-1/2 unless it starts a new [Event ...]
+    // Cut invalid trailing chatter after *, 1-0, 0-1, or 1/2-1/2 while re-queueing valid PGN remainders
     const resultHit = findFirstResultOutsideComments(line);
     if (resultHit) {
       const beforeAndResult = line.slice(0, resultHit.endIndex).trimEnd();
       cleaned.push(beforeAndResult);
       updateBraceState(beforeAndResult);
       awaitingNextEventAfterResult = true;
-      if (resultHit.remainder && VISION_EVENT_HEADER_START_REGEX.test(resultHit.remainder)) {
+      if (
+        resultHit.remainder &&
+        !VISION_CHATTER_PREFIX_REGEX.test(resultHit.remainder) &&
+        (VISION_EVENT_HEADER_START_REGEX.test(resultHit.remainder) ||
+          VISION_PGN_CONTINUATION_REGEX.test(resultHit.remainder))
+      ) {
         queue.unshift(resultHit.remainder);
       }
       continue;
