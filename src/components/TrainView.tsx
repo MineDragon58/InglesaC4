@@ -3947,7 +3947,7 @@ export function TrainView({
             onClick={() => setHiddenModalOpen(false)}
           >
             <div
-              className="flex max-h-[80vh] w-full max-w-lg flex-col overflow-hidden rounded-lg border border-white/[0.12] bg-[#15181E] shadow-[0_28px_70px_-20px_rgba(0,0,0,0.95)]"
+              className="mobile-modal-fit flex max-h-[80vh] w-full max-w-lg flex-col overflow-hidden rounded-lg border border-white/[0.12] bg-[#15181E] shadow-[0_28px_70px_-20px_rgba(0,0,0,0.95)]"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-center justify-between gap-3 border-b border-white/[0.08] px-4 py-3">
@@ -4211,7 +4211,7 @@ export function TrainView({
                     <button
                       type="button"
                       onClick={() => startSm2Queue(nextBatch, nextCap)}
-                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#C9A462] px-3 py-2 text-[13px] font-semibold text-[#111317]"
+                      className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-md bg-[#C9A462] px-3 py-2 text-[13px] font-semibold text-[#111317]"
                     >
                       <Zap className="h-3.5 w-3.5" aria-hidden="true" />
                       Otra tanda corta ({nextCap})
@@ -4236,7 +4236,7 @@ export function TrainView({
                       }
                       launchSm2Card(nextCandidate);
                     }}
-                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#C9A462] px-3 py-2 text-[13px] font-semibold text-[#111317]"
+                    className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-md bg-[#C9A462] px-3 py-2 text-[13px] font-semibold text-[#111317]"
                   >
                     <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
                     {sm2ShortCap !== null
@@ -4252,7 +4252,7 @@ export function TrainView({
                     const nextIdx = (weakQueueIndex + 1) % weakPoints.length;
                     launchWeakItem(weakPoints[nextIdx], nextIdx);
                   }}
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#D98C5F] px-3 py-2 text-[13px] font-semibold text-[#111317]"
+                  className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-md bg-[#D98C5F] px-3 py-2 text-[13px] font-semibold text-[#111317]"
                 >
                   <Target className="h-3.5 w-3.5" aria-hidden="true" />
                   Siguiente punto débil
@@ -4262,7 +4262,7 @@ export function TrainView({
                 <button
                   type="button"
                   onClick={() => startRandomSession(playerSide)}
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#C9A462] px-3 py-2 text-[13px] font-semibold text-[#111317]"
+                  className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-md bg-[#C9A462] px-3 py-2 text-[13px] font-semibold text-[#111317]"
                 >
                   <Shuffle className="h-3.5 w-3.5" aria-hidden="true" />
                   Siguiente variante
@@ -4272,7 +4272,7 @@ export function TrainView({
                 <button
                   type="button"
                   onClick={handleRepeatLine}
-                  className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-md px-2.5 py-2 text-[12px] ${
+                  className={`inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-md px-2.5 py-2 text-[12px] ${
                     isRandomSession || activePracticeKind !== 'normal'
                       ? 'border border-white/[0.14] bg-[#161920] font-medium text-[#ECEEF2]'
                       : 'bg-[#C9A462] font-semibold text-[#111317]'
@@ -4285,7 +4285,7 @@ export function TrainView({
                   <button
                     type="button"
                     onClick={handleMarkBranchCompleted}
-                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md border border-[#5FB88A]/35 bg-[#5FB88A]/[0.1] px-2.5 py-2 text-[12px] font-medium text-[#A9DFC1]"
+                    className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-md border border-[#5FB88A]/35 bg-[#5FB88A]/[0.1] px-2.5 py-2 text-[12px] font-medium text-[#A9DFC1]"
                   >
                     <Check className="h-3.5 w-3.5" aria-hidden="true" />
                     Completada
@@ -4299,7 +4299,7 @@ export function TrainView({
                 <button
                   type="button"
                   onClick={() => handlePlayOpponentMove()}
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-md bg-[#C9A462] px-3 py-2.5 text-[13px] font-semibold text-[#111317]"
+                  className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-md bg-[#C9A462] px-3 py-2.5 text-[13px] font-semibold text-[#111317]"
                 >
                   <span>Siguiente jugada</span>
                   <ChevronRight className="h-4 w-4" aria-hidden="true" />
@@ -4310,7 +4310,7 @@ export function TrainView({
                   type="button"
                   disabled={isWaitingForOpponent || currentTurn !== playerSide}
                   onClick={handleHint}
-                  className="inline-flex flex-1 items-center justify-center gap-1 rounded-md border border-[#C9A462]/40 bg-[#C9A462]/10 px-2 py-2 text-[12px] font-medium text-[#E8D2A7] disabled:opacity-45"
+                  className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1 rounded-md border border-[#C9A462]/40 bg-[#C9A462]/10 px-2 py-2 text-[12px] font-medium text-[#E8D2A7] disabled:opacity-45"
                 >
                   <Lightbulb className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span>{hintStep === 0 ? 'Pista' : hintStep === 1 ? 'Pista 2/2' : 'Pista'}</span>
@@ -4318,7 +4318,7 @@ export function TrainView({
                 <button
                   type="button"
                   onClick={handleRepeatLine}
-                  className="inline-flex flex-1 items-center justify-center gap-1 rounded-md border border-white/[0.12] bg-[#161920] px-2 py-2 text-[12px] font-medium text-[#D4D9E4]"
+                  className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1 rounded-md border border-white/[0.12] bg-[#161920] px-2 py-2 text-[12px] font-medium text-[#D4D9E4]"
                 >
                   <RotateCcw className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span>Repetir</span>
@@ -4327,7 +4327,7 @@ export function TrainView({
                   <button
                     type="button"
                     onClick={handleMarkBranchCompleted}
-                    className="inline-flex flex-1 items-center justify-center gap-1 rounded-md border border-[#5FB88A]/35 bg-[#5FB88A]/[0.08] px-2 py-2 text-[12px] font-medium text-[#A9DFC1]"
+                    className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1 rounded-md border border-[#5FB88A]/35 bg-[#5FB88A]/[0.08] px-2 py-2 text-[12px] font-medium text-[#A9DFC1]"
                   >
                     <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                     <span>Completada</span>

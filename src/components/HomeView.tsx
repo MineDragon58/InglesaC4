@@ -146,7 +146,7 @@ export function HomeView({
     : null;
 
   return (
-    <div className="study-scroll min-h-0 flex-1 overflow-y-auto px-5 py-8 lg:px-10 lg:py-10">
+    <div className="study-scroll min-h-0 flex-1 overflow-y-auto px-5 py-8 lg:px-10 lg:py-10 max-md:overflow-x-hidden max-md:px-3 max-md:py-4">
       <div className="mx-auto max-w-[1160px] space-y-10">
         {/* Page Heading */}
         <header className="flex flex-wrap items-end justify-between gap-4 border-b border-white/[0.08] pb-5">

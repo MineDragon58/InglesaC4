@@ -969,7 +969,7 @@ export function LineHierarchySelector({
         onClick={() => setIsOpen((v) => !v)}
         aria-expanded={isOpen}
         aria-haspopup="tree"
-        className={`flex w-full items-start justify-between gap-2 rounded border px-2.5 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#C9A462]/70 ${
+        className={`flex w-full items-start justify-between gap-2 rounded border px-2.5 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#C9A462]/70 max-md:min-h-[40px] max-md:items-center ${
           isOpen
             ? 'border-[#C9A462]/55 bg-[#12151C] text-[#F4EBD7]'
             : 'border-white/[0.12] bg-[#0F1115] text-[#ECEEF2] hover:border-white/[0.22]'
@@ -988,7 +988,7 @@ export function LineHierarchySelector({
 
       {/* Inline Collapsible Hierarchical Tree (bounded height so move table stays visible below) */}
       {isOpen && (
-        <div className="overflow-hidden rounded border border-white/[0.12] bg-[#0F1115] shadow-lg max-md:w-full max-md:max-w-full">
+        <div className="overflow-hidden rounded border border-white/[0.12] bg-[#0F1115] shadow-lg max-md:relative max-md:z-30 max-md:w-full max-md:max-w-full">
           {/* Quick filter input */}
           <div className="flex items-center gap-1.5 border-b border-white/[0.08] bg-[#13161C] px-2 py-1.5">
             <Search className="h-3.5 w-3.5 shrink-0 text-[#6E778A]" aria-hidden="true" />
@@ -1425,7 +1425,7 @@ export function LineHierarchySelector({
             <form
               onSubmit={handleConfirmRename}
               onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-md rounded-lg border border-white/[0.12] bg-[#161920] p-5 shadow-2xl"
+              className="mobile-modal-fit w-full max-w-md rounded-lg border border-white/[0.12] bg-[#161920] p-5 shadow-2xl max-md:p-4"
             >
               <div className="flex items-start justify-between gap-3">
                 <div>
@@ -1565,7 +1565,7 @@ export function LineHierarchySelector({
           >
             <div
               onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-sm rounded-lg border border-white/[0.12] bg-[#161920] p-5 shadow-2xl"
+              className="mobile-modal-fit w-full max-w-sm rounded-lg border border-white/[0.12] bg-[#161920] p-5 shadow-2xl max-md:p-4"
             >
               <h2
                 id="delete-chapter-modal-title"

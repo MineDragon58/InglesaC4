@@ -818,7 +818,7 @@ export function VariationTree({
           role="menu"
           aria-label="Acciones de jugada"
           style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
-          className="fixed z-50 w-[248px] overflow-hidden rounded-lg border border-white/[0.12] bg-[#1A1E27] py-1 shadow-2xl shadow-black/60"
+          className="mobile-modal-fit fixed z-50 w-[248px] overflow-hidden rounded-lg border border-white/[0.12] bg-[#1A1E27] py-1 shadow-2xl shadow-black/60"
         >
           <div className="border-b border-white/[0.07] px-3 py-1.5 text-[11px] font-medium text-[#8F98AB]">
             <span className="font-mono text-[#ECEEF2]">

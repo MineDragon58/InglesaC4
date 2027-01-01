@@ -19,11 +19,11 @@ const TABS: Array<{ id: LibraryTab; label: string; icon: typeof BookOpen }> = [
 export function LibraryHubView({ activeTab, onChangeTab, children }: LibraryHubViewProps) {
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[#0F1115]">
-      <div className="shrink-0 border-b border-white/[0.08] bg-[#13161C] px-5 lg:px-8">
+      <div className="shrink-0 border-b border-white/[0.08] bg-[#13161C] px-5 lg:px-8 max-md:px-3">
         <div
           role="tablist"
           aria-label="Secciones de biblioteca e importación"
-          className="mx-auto flex max-w-[1400px] items-center gap-6 overflow-x-auto"
+          className="mx-auto flex max-w-[1400px] items-center gap-6 overflow-x-auto max-md:gap-4"
         >
           {TABS.map((tab) => {
             const Icon = tab.icon;

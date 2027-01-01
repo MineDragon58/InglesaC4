@@ -95,12 +95,20 @@ body,
     opacity: 1;
   }
 
-  /* Evita recorte horizontal/vertical del tablero en Practicar con IA en móvil (< 768px) */
-  .mobile-ai-board {
+  /* Evita recorte horizontal/vertical de tableros en móvil (< 768px) */
+  .mobile-ai-board,
+  .mobile-square-board {
     width: 100%;
     max-width: calc(100vw - 1rem);
     aspect-ratio: 1 / 1;
     height: auto;
     flex-shrink: 0;
+  }
+
+  /* Mantiene modales y menús dentro del viewport móvil (< 768px) */
+  .mobile-modal-fit {
+    max-width: calc(100vw - 1.5rem);
+    max-height: 75vh;
+    overflow-y: auto;
   }
 }

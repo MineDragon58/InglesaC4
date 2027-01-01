@@ -162,7 +162,7 @@ export function InfoPanel({
   const continuationsCount = positionRecord.continuations.length;
 
   return (
-    <aside className="flex min-h-0 flex-1 flex-col overflow-hidden border-l border-white/[0.08] bg-[#15181E]">
+    <aside className="flex min-h-0 flex-1 flex-col overflow-hidden border-l border-white/[0.08] bg-[#15181E] max-md:flex-none max-md:overflow-visible max-md:border-l-0 max-md:border-t max-md:border-white/[0.08]">
       {/* Fixed Header: Breadcrumbs + Promote/Edit + Mastery & Favorite controls */}
       {targetLine && (
         <div className="shrink-0 space-y-2 border-b border-white/[0.08] bg-[#13161C] px-3.5 py-2.5">
@@ -309,7 +309,7 @@ export function InfoPanel({
       <div
         role="tablist"
         aria-label="Secciones del panel de estudio"
-        className="flex w-full min-w-0 shrink-0 flex-nowrap items-center justify-between gap-1 overflow-hidden border-b border-white/[0.08] bg-[#13161C] px-3 pt-1.5"
+        className="mobile-tabs-scroll flex w-full min-w-0 shrink-0 flex-nowrap items-center justify-between gap-1 overflow-hidden border-b border-white/[0.08] bg-[#13161C] px-3 pt-1.5 max-md:justify-start max-md:gap-3"
       >
         <button
           type="button"
@@ -374,7 +374,7 @@ export function InfoPanel({
       </div>
 
       {/* Scrollable Active Tab Content */}
-      <div className="study-scroll flex min-h-0 flex-1 flex-col overflow-y-auto">
+      <div className="study-scroll flex min-h-0 flex-1 flex-col overflow-y-auto max-md:overflow-visible">
         {activeTab === 'marin' && (
           <section className="flex-1 px-3.5 py-3">
             <div className="mb-2.5 flex items-center justify-between gap-2">

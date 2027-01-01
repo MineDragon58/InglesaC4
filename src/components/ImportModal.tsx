@@ -56,7 +56,7 @@ export function ImportView({
   const selectedSource = sources.find((s) => s.id === sourceId);
 
   return (
-    <div className="study-scroll min-h-0 flex-1 overflow-y-auto px-5 py-8 lg:px-10">
+    <div className="study-scroll min-h-0 flex-1 overflow-y-auto px-5 py-8 lg:px-10 max-md:overflow-x-hidden max-md:px-3 max-md:py-4">
       <div className="mx-auto max-w-[1040px] space-y-6">
         <div className="border-b border-white/[0.08] pb-5">
           <h1 className="font-serif text-[26px] font-semibold tracking-tight text-[#ECEEF2]">

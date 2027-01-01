@@ -566,9 +566,9 @@ export function MyGamesView({
   const lichessUrl = `https://lichess.org/analysis/${currentFen.trim().replace(/\s+/g, '_')}`;
 
   return (
-    <main className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto bg-[#0F1115] max-md:overflow-x-hidden lg:grid-cols-[268px_minmax(0,1fr)_272px] lg:overflow-hidden xl:grid-cols-[284px_minmax(0,1fr)_292px]">
+    <main className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto bg-[#0F1115] max-md:flex max-md:flex-col max-md:flex-1 max-md:min-h-0 max-md:overflow-y-auto max-md:overflow-x-hidden lg:grid-cols-[268px_minmax(0,1fr)_272px] lg:overflow-hidden xl:grid-cols-[284px_minmax(0,1fr)_292px]">
       {/* Left Sidebar: My Games Library & Import */}
-      <aside className="flex min-w-0 flex-col overflow-hidden border-b border-white/[0.08] bg-[#15181E] max-md:order-3 max-md:w-full lg:min-h-0 lg:border-r lg:border-b-0">
+      <aside className="flex min-w-0 flex-col overflow-hidden border-b border-white/[0.08] bg-[#15181E] max-md:order-3 max-md:w-full max-md:shrink-0 max-md:overflow-visible lg:min-h-0 lg:border-r lg:border-b-0">
         <div className="flex min-w-0 flex-col gap-2.5 border-b border-white/[0.08] p-3">
           <div className="flex min-w-0 items-center justify-between gap-2">
             <div className="min-w-0">
@@ -702,12 +702,12 @@ export function MyGamesView({
               )}
             </div>
 
-            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5 max-md:gap-2">
               <select
                 value={resultFilter}
                 onChange={(e) => setResultFilter(e.target.value as ResultFilter)}
                 aria-label="Filtrar por resultado"
-                className="min-w-[100px] flex-1 rounded-md border border-white/[0.08] bg-[#0F1115] px-2 py-1.5 text-[11px] text-[#C8D0DF] focus:border-[#C9A462]/60 focus:outline-none"
+                className="min-w-[100px] flex-1 rounded-md border border-white/[0.08] bg-[#0F1115] px-2 py-1.5 text-[11px] text-[#C8D0DF] focus:border-[#C9A462]/60 focus:outline-none max-md:min-h-[36px]"
               >
                 <option value="all">Resultado: Todos</option>
                 <option value="1-0">1-0 (Blancas)</option>
@@ -719,7 +719,7 @@ export function MyGamesView({
                 type="button"
                 onClick={handleFilterByCurrentPosition}
                 title="Filtrar partidas que alcancen la posición actual del tablero (incluye transposiciones)"
-                className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1.5 text-[11px] font-medium transition-colors ${
+                className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1.5 text-[11px] font-medium transition-colors max-md:min-h-[36px] ${
                   positionFilterSource === 'board' && positionFilterFen === normalizeFen(currentFen)
                     ? 'border-[#C9A462]/65 bg-[#C9A462]/18 text-[#F4EBD7]'
                     : 'border-white/[0.08] bg-[#0F1115] text-[#C8D0DF] hover:border-[#C9A462]/45 hover:text-[#ECEEF2]'
@@ -736,7 +736,7 @@ export function MyGamesView({
                   setFenInputError(null);
                 }}
                 title="Buscar partidas por un FEN pegado manualmente"
-                className={`shrink-0 rounded-md border px-2 py-1.5 font-mono text-[11px] font-medium transition-colors ${
+                className={`shrink-0 rounded-md border px-2 py-1.5 font-mono text-[11px] font-medium transition-colors max-md:min-h-[36px] ${
                   showFenInput || positionFilterSource === 'manual'
                     ? 'border-[#C9A462]/65 bg-[#C9A462]/18 text-[#F4EBD7]'
                     : 'border-white/[0.08] bg-[#0F1115] text-[#9BA3B4] hover:border-[#C9A462]/45 hover:text-[#ECEEF2]'
@@ -938,14 +938,14 @@ export function MyGamesView({
       </aside>
 
       {/* Center Column: Board Viewer */}
-      <section className="flex min-h-0 min-w-0 flex-col items-center justify-center px-3 py-3 max-md:order-1 max-md:w-full max-md:px-2.5 max-md:py-3 lg:overflow-y-auto lg:px-5">
-        <div className="flex w-full max-w-[min(720px,calc(100vh-195px))] flex-col gap-2 max-md:max-w-full">
+      <section className="flex min-h-0 min-w-0 flex-col items-center justify-center px-3 py-3 max-md:order-1 max-md:h-auto max-md:w-full max-md:shrink-0 max-md:justify-start max-md:px-2 max-md:py-2 lg:overflow-y-auto lg:px-5">
+        <div className="flex w-full max-w-[min(720px,calc(100vh-195px))] flex-col gap-2 max-md:min-w-0 max-md:max-w-[calc(100vw-1rem)] max-md:gap-1.5">
           {/* Header status + active game color & delete controls */}
-          <div className="flex min-h-[28px] flex-wrap items-center justify-between gap-2 text-[12.5px]">
+          <div className="flex min-h-[28px] flex-wrap items-center justify-between gap-2 text-[12.5px] max-md:min-w-0 max-md:max-w-full max-md:gap-1.5">
             {activeGame ? (
               <>
-                <div className="flex min-w-0 flex-wrap items-center gap-2">
-                  <span className="font-semibold text-[#ECEEF2]">
+                <div className="flex min-w-0 flex-wrap items-center gap-2 max-md:max-w-full max-md:gap-x-1.5 max-md:gap-y-0.5">
+                  <span className="font-semibold text-[#ECEEF2] max-md:min-w-0 max-md:truncate">
                     {activeGame.white} vs {activeGame.black}
                   </span>
                   <span className="text-[#4F5666]">·</span>
@@ -953,14 +953,14 @@ export function MyGamesView({
                   {activeGame.event && (
                     <>
                       <span className="text-[#4F5666]">·</span>
-                      <span className="truncate text-[12px] text-[#8F98AB]">
+                      <span className="truncate text-[12px] text-[#8F98AB] max-md:max-w-full">
                         {activeGame.event}
                       </span>
                     </>
                   )}
                 </div>
 
-                <div className="flex shrink-0 items-center gap-2 text-[11px]">
+                <div className="flex shrink-0 items-center gap-2 text-[11px] max-md:max-w-full max-md:flex-wrap max-md:gap-1.5">
                   <div className="inline-flex items-center gap-0.5 rounded-md border border-white/[0.08] bg-[#15181E] p-0.5">
                     <span className="px-1.5 text-[#6E7788]">Yo:</span>
                     <button
@@ -971,7 +971,7 @@ export function MyGamesView({
                           activeGame.userColor === 'w' ? null : 'w'
                         )
                       }
-                      className={`rounded px-1.5 py-0.5 font-medium transition-colors ${
+                      className={`rounded px-1.5 py-0.5 font-medium transition-colors max-md:min-h-[32px] max-md:px-2 ${
                         activeUserColor === 'w'
                           ? 'bg-[#C9A462]/25 text-[#F4EBD7]'
                           : 'text-[#8F98AB] hover:text-[#ECEEF2]'
@@ -987,7 +987,7 @@ export function MyGamesView({
                           activeGame.userColor === 'b' ? null : 'b'
                         )
                       }
-                      className={`rounded px-1.5 py-0.5 font-medium transition-colors ${
+                      className={`rounded px-1.5 py-0.5 font-medium transition-colors max-md:min-h-[32px] max-md:px-2 ${
                         activeUserColor === 'b'
                           ? 'bg-[#C9A462]/25 text-[#F4EBD7]'
                           : 'text-[#8F98AB] hover:text-[#ECEEF2]'
@@ -1024,7 +1024,7 @@ export function MyGamesView({
                       onClick={() => setConfirmDeleteId(activeGame.id)}
                       aria-label="Eliminar partida"
                       title="Eliminar partida"
-                      className="rounded-md border border-white/[0.08] bg-[#15181E] p-1.5 text-[#7E8799] transition-colors hover:border-[#E06C75]/40 hover:bg-[#E06C75]/12 hover:text-[#F29AA1]"
+                      className="rounded-md border border-white/[0.08] bg-[#15181E] p-1.5 text-[#7E8799] transition-colors hover:border-[#E06C75]/40 hover:bg-[#E06C75]/12 hover:text-[#F29AA1] max-md:flex max-md:h-9 max-md:w-9 max-md:items-center max-md:justify-center"
                     >
                       <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
@@ -1065,7 +1065,7 @@ export function MyGamesView({
           )}
 
           {/* Chessboard */}
-          <div className="relative mx-auto aspect-square w-full max-w-[min(720px,calc(100vh-195px))] overflow-hidden rounded-[6px] border border-white/[0.12] bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)] max-md:max-w-full">
+          <div className="mobile-square-board relative mx-auto aspect-square w-full max-w-[min(720px,calc(100vh-195px))] overflow-hidden rounded-[6px] border border-white/[0.12] bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)] max-md:aspect-square max-md:h-auto max-md:w-full max-md:max-w-[calc(100vw-1rem)] max-md:shrink-0">
             <Chessboard
               options={{
                 id: 'my-games-board',
@@ -1096,7 +1096,7 @@ export function MyGamesView({
           </div>
 
           {/* Transport Controls */}
-          <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-1.5 max-md:sticky max-md:bottom-0 max-md:z-20 max-md:rounded-md max-md:border max-md:border-white/[0.12] max-md:bg-[#12151B] max-md:px-2 max-md:py-2 max-md:shadow-[0_-10px_28px_-14px_rgba(0,0,0,0.85)]">
             <div className="flex items-center gap-1">
               <button
                 type="button"
@@ -1104,7 +1104,7 @@ export function MyGamesView({
                 onClick={() => setStepIndex(-1)}
                 title="Inicio (Home)"
                 aria-label="Ir al inicio"
-                className="flex h-8 w-8 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#C8D0DF] transition-colors hover:bg-[#20242E] disabled:opacity-35"
+                className="flex h-8 w-8 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#C8D0DF] transition-colors hover:bg-[#20242E] disabled:opacity-35 max-md:h-10 max-md:w-10"
               >
                 <ChevronsLeft className="h-4 w-4" />
               </button>
@@ -1114,7 +1114,7 @@ export function MyGamesView({
                 onClick={() => setStepIndex((i) => Math.max(-1, i - 1))}
                 title="Jugada anterior (←)"
                 aria-label="Jugada anterior"
-                className="flex h-8 w-10 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#C8D0DF] transition-colors hover:bg-[#20242E] disabled:opacity-35"
+                className="flex h-8 w-10 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#C8D0DF] transition-colors hover:bg-[#20242E] disabled:opacity-35 max-md:h-10 max-md:w-11"
               >
                 <ChevronLeft className="h-4 w-4" />
               </button>
@@ -1128,7 +1128,7 @@ export function MyGamesView({
                 }
                 title="Jugada siguiente (→)"
                 aria-label="Jugada siguiente"
-                className="flex h-8 w-10 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#C8D0DF] transition-colors hover:bg-[#20242E] disabled:opacity-35"
+                className="flex h-8 w-10 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#C8D0DF] transition-colors hover:bg-[#20242E] disabled:opacity-35 max-md:h-10 max-md:w-11"
               >
                 <ChevronRight className="h-4 w-4" />
               </button>
@@ -1138,7 +1138,7 @@ export function MyGamesView({
                 onClick={() => activeGame && setStepIndex(activeGame.moves.length - 1)}
                 title="Final de la partida (End)"
                 aria-label="Ir al final"
-                className="flex h-8 w-8 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#C8D0DF] transition-colors hover:bg-[#20242E] disabled:opacity-35"
+                className="flex h-8 w-8 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#C8D0DF] transition-colors hover:bg-[#20242E] disabled:opacity-35 max-md:h-10 max-md:w-10"
               >
                 <ChevronsRight className="h-4 w-4" />
               </button>
@@ -1150,7 +1150,7 @@ export function MyGamesView({
                 onClick={() => setOrientation((o) => (o === 'white' ? 'black' : 'white'))}
                 title="Invertir tablero (F)"
                 aria-label="Invertir tablero"
-                className="flex h-8 w-8 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#9BA3B4] transition-colors hover:bg-[#20242E] hover:text-[#ECEEF2]"
+                className="flex h-8 w-8 items-center justify-center rounded-md border border-white/[0.08] bg-[#161920] text-[#9BA3B4] transition-colors hover:bg-[#20242E] hover:text-[#ECEEF2] max-md:h-10 max-md:w-10"
               >
                 <FlipVertical2 className="h-4 w-4" />
               </button>
@@ -1158,7 +1158,7 @@ export function MyGamesView({
                 type="button"
                 onClick={() => void handleCopyFen()}
                 title="Copiar FEN de la posición actual"
-                className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.08] bg-[#161920] px-2.5 text-[11.5px] font-medium text-[#9BA3B4] transition-colors hover:bg-[#20242E] hover:text-[#ECEEF2]"
+                className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.08] bg-[#161920] px-2.5 text-[11.5px] font-medium text-[#9BA3B4] transition-colors hover:bg-[#20242E] hover:text-[#ECEEF2] max-md:h-10 max-md:px-2.5"
               >
                 {copiedFen ? (
                   <>
@@ -1177,7 +1177,7 @@ export function MyGamesView({
                 target="_blank"
                 rel="noopener noreferrer"
                 title="Abrir esta posición en el análisis de Lichess"
-                className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.08] bg-[#161920] px-2.5 text-[11.5px] font-medium text-[#9BA3B4] transition-colors hover:border-[#C9A462]/45 hover:bg-[#20242E] hover:text-[#ECEEF2]"
+                className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.08] bg-[#161920] px-2.5 text-[11.5px] font-medium text-[#9BA3B4] transition-colors hover:border-[#C9A462]/45 hover:bg-[#20242E] hover:text-[#ECEEF2] max-md:h-10 max-md:px-2.5"
               >
                 <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                 <span className="hidden sm:inline">Abrir en Lichess</span>
@@ -1188,9 +1188,9 @@ export function MyGamesView({
       </section>
 
       {/* Right Panel: Repertoire Comparison Summary + Move List */}
-      <aside className="flex min-h-0 min-w-0 flex-col overflow-hidden border-t border-white/[0.08] bg-[#15181E] max-md:order-2 max-md:w-full lg:border-t-0 lg:border-l">
+      <aside className="flex min-h-0 min-w-0 flex-col overflow-hidden border-t border-white/[0.08] bg-[#15181E] max-md:order-2 max-md:w-full max-md:shrink-0 max-md:overflow-visible lg:border-t-0 lg:border-l">
         {/* Repertoire Comparison Summary */}
-        <div className="study-scroll max-h-[54%] min-w-0 overflow-y-auto overflow-x-hidden break-words border-b border-white/[0.08] p-3">
+        <div className="study-scroll max-h-[54%] min-w-0 overflow-y-auto overflow-x-hidden break-words border-b border-white/[0.08] p-3 max-md:max-h-none">
           <div className="flex min-w-0 items-center gap-2 text-[#C9A462]">
             <BookOpen className="h-4 w-4 shrink-0" aria-hidden="true" />
             <h2 className="min-w-0 break-words text-[11.5px] font-semibold uppercase tracking-[0.07em]">

@@ -359,11 +359,11 @@ export function StudyBoard({
     currentStepIndex < path.length - 1 || positionRecord.continuations.length > 0;
 
   return (
-    <div className="flex min-h-full w-full flex-col items-center px-3 py-2.5 lg:px-6 lg:py-3">
-      <div className="my-auto flex w-full max-w-[min(660px,calc(100vh-215px))] min-w-0 flex-col gap-2">
+    <div className="flex min-h-full w-full flex-col items-center px-3 py-2.5 max-md:min-h-0 max-md:px-2 max-md:py-2 lg:px-6 lg:py-3">
+      <div className="my-auto flex w-full max-w-[min(660px,calc(100vh-215px))] min-w-0 flex-col gap-2 max-md:my-0 max-md:max-w-[calc(100vw-1rem)] max-md:gap-1.5">
         {/* Top bar: Single clean aligned row (Status left, Turn + Edit Mode right) */}
-        <div className="flex min-h-[32px] w-full min-w-0 flex-wrap items-center justify-between gap-2 text-[12px] sm:flex-nowrap">
-          <div className="flex min-w-0 items-center gap-2 overflow-hidden">
+        <div className="flex min-h-[32px] w-full min-w-0 flex-wrap items-center justify-between gap-2 text-[12px] max-md:gap-1.5 sm:flex-nowrap">
+          <div className="flex min-w-0 items-center gap-2 overflow-hidden max-md:max-w-full max-md:flex-wrap max-md:overflow-visible">
             {onToggleTreeDrawer && (
               <button
                 type="button"
@@ -497,7 +497,7 @@ export function StudyBoard({
 
         {/* Chessboard Container */}
         <div
-          className={`relative aspect-square w-full overflow-hidden rounded-[6px] border bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)] transition-colors max-md:max-w-full ${
+          className={`mobile-square-board relative aspect-square w-full overflow-hidden rounded-[6px] border bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)] transition-colors max-md:aspect-square max-md:h-auto max-md:w-full max-md:max-w-[calc(100vw-1rem)] max-md:shrink-0 ${
             isEditMode
               ? 'border-[#C9A462]/55 ring-1 ring-[#C9A462]/25'
               : 'border-white/[0.12]'
@@ -712,7 +712,7 @@ export function StudyBoard({
         </div>
 
         {/* Single compact minimal toolbar matching the board width */}
-        <div className="flex h-10 w-full min-w-0 items-center justify-between gap-2">
+        <div className="flex h-10 w-full min-w-0 items-center justify-between gap-2 max-md:h-auto max-md:min-h-[44px] max-md:flex-wrap max-md:gap-1.5">
           {/* Left: Unified navigation cluster (ghost buttons, no individual boxes) */}
           <div
             role="group"
@@ -725,7 +725,7 @@ export function StudyBoard({
               disabled={currentStepIndex < 0}
               title="Inicio (Home)"
               aria-label="Ir al inicio"
-              className="flex h-8 w-8 items-center justify-center rounded text-[#9BA3B4] transition-colors hover:bg-white/[0.08] hover:text-[#ECEEF2] disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-[#9BA3B4]"
+              className="flex h-8 w-8 items-center justify-center rounded text-[#9BA3B4] transition-colors hover:bg-white/[0.08] hover:text-[#ECEEF2] disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-[#9BA3B4] max-md:h-10 max-md:w-10"
             >
               <ChevronsLeft className="h-[17px] w-[17px]" strokeWidth={1.85} />
             </button>
@@ -735,7 +735,7 @@ export function StudyBoard({
               disabled={currentStepIndex < 0}
               title="Jugada anterior (←)"
               aria-label="Jugada anterior"
-              className="flex h-8 w-9 items-center justify-center rounded text-[#B8C0CF] transition-colors hover:bg-white/[0.08] hover:text-[#ECEEF2] disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-[#B8C0CF]"
+              className="flex h-8 w-9 items-center justify-center rounded text-[#B8C0CF] transition-colors hover:bg-white/[0.08] hover:text-[#ECEEF2] disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-[#B8C0CF] max-md:h-10 max-md:w-10"
             >
               <ChevronLeft className="h-[18px] w-[18px]" strokeWidth={2} />
             </button>
@@ -745,7 +745,7 @@ export function StudyBoard({
               disabled={!canGoForward}
               title="Jugada siguiente (→)"
               aria-label="Jugada siguiente"
-              className="flex h-8 w-9 items-center justify-center rounded text-[#B8C0CF] transition-colors hover:bg-white/[0.08] hover:text-[#ECEEF2] disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-[#B8C0CF]"
+              className="flex h-8 w-9 items-center justify-center rounded text-[#B8C0CF] transition-colors hover:bg-white/[0.08] hover:text-[#ECEEF2] disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-[#B8C0CF] max-md:h-10 max-md:w-10"
             >
               <ChevronRight className="h-[18px] w-[18px]" strokeWidth={2} />
             </button>
@@ -755,7 +755,7 @@ export function StudyBoard({
               disabled={currentStepIndex >= path.length - 1}
               title="Final de línea (End)"
               aria-label="Ir al final de la línea"
-              className="flex h-8 w-8 items-center justify-center rounded text-[#9BA3B4] transition-colors hover:bg-white/[0.08] hover:text-[#ECEEF2] disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-[#9BA3B4]"
+              className="flex h-8 w-8 items-center justify-center rounded text-[#9BA3B4] transition-colors hover:bg-white/[0.08] hover:text-[#ECEEF2] disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-[#9BA3B4] max-md:h-10 max-md:w-10"
             >
               <ChevronsRight className="h-[17px] w-[17px]" strokeWidth={1.85} />
             </button>
@@ -772,7 +772,7 @@ export function StudyBoard({
                   ? 'Ocultar flechas de continuaciones documentadas'
                   : 'Mostrar flechas de continuaciones documentadas'
               }
-              className={`inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-[12px] font-medium transition-colors ${
+              className={`inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-[12px] font-medium transition-colors max-md:h-10 max-md:w-10 max-md:justify-center max-md:px-0 ${
                 showContinuationArrows
                   ? 'bg-[#C9A462]/15 text-[#E5CB98] hover:bg-[#C9A462]/22'
                   : 'text-[#8F98AB] hover:bg-white/[0.07] hover:text-[#ECEEF2]'
@@ -787,7 +787,7 @@ export function StudyBoard({
               onClick={onToggleOrientation}
               title="Girar tablero (F)"
               aria-label="Girar tablero"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[#8F98AB] transition-colors hover:bg-white/[0.07] hover:text-[#ECEEF2]"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[#8F98AB] transition-colors hover:bg-white/[0.07] hover:text-[#ECEEF2] max-md:h-10 max-md:w-10"
             >
               <FlipVertical2 className="h-4 w-4" aria-hidden="true" />
             </button>
@@ -800,7 +800,7 @@ export function StudyBoard({
                 aria-expanded={moreMenuOpen}
                 title="Más opciones"
                 aria-label="Más opciones"
-                className={`flex h-8 w-8 items-center justify-center rounded-md transition-colors ${
+                className={`flex h-8 w-8 items-center justify-center rounded-md transition-colors max-md:h-10 max-md:w-10 ${
                   moreMenuOpen
                     ? 'bg-white/[0.1] text-[#ECEEF2]'
                     : 'text-[#8F98AB] hover:bg-white/[0.07] hover:text-[#ECEEF2]'
@@ -813,7 +813,7 @@ export function StudyBoard({
                 <div
                   role="menu"
                   aria-label="Opciones del tablero"
-                  className="absolute bottom-full right-0 z-30 mb-1.5 w-[228px] overflow-hidden rounded-lg border border-white/[0.12] bg-[#171B23] py-1.5 shadow-[0_18px_48px_-12px_rgba(0,0,0,0.85)]"
+                  className="mobile-modal-fit absolute bottom-full right-0 z-30 mb-1.5 w-[228px] overflow-hidden rounded-lg border border-white/[0.12] bg-[#171B23] py-1.5 shadow-[0_18px_48px_-12px_rgba(0,0,0,0.85)]"
                 >
                   {/* Board theme swatches */}
                   {onChangeBoardTheme && (

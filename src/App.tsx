@@ -1803,7 +1803,7 @@ export default function App() {
     activeView === 'library' || activeView === 'sources' || activeView === 'import';
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[#0F1115] text-[#ECEEF2] max-md:w-full max-md:overflow-x-hidden">
+    <div className="flex h-screen flex-col overflow-hidden bg-[#0F1115] text-[#ECEEF2] max-md:h-[100dvh] max-md:w-full max-md:overflow-x-hidden">
       <TopBar activeView={activeView} onChangeView={setActiveView} />
 
       {/* Mobile Primary View Switcher */}
@@ -2129,7 +2129,7 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-5 left-1/2 z-50 -translate-x-1/2 rounded-md border border-white/[0.14] bg-[#1B1F28] px-4 py-2 text-[12.5px] font-medium text-[#ECEEF2] shadow-xl"
+          className="fixed bottom-5 left-1/2 z-50 -translate-x-1/2 rounded-md border border-white/[0.14] bg-[#1B1F28] px-4 py-2 text-[12.5px] font-medium text-[#ECEEF2] shadow-xl max-md:bottom-4 max-md:max-w-[calc(100vw-1.5rem)] max-md:text-center"
         >
           {toastMessage}
         </div>
@@ -2143,7 +2143,7 @@ export default function App() {
           onClick={() => setPendingDeleteTarget(null)}
         >
           <div
-            className="w-full max-w-md rounded-xl border border-white/[0.12] bg-[#161920] p-5 shadow-2xl shadow-black/60"
+            className="mobile-modal-fit w-full max-w-md rounded-xl border border-white/[0.12] bg-[#161920] p-5 shadow-2xl shadow-black/60 max-md:p-4"
             onClick={(e) => e.stopPropagation()}
           >
             <h2
@@ -2204,7 +2204,7 @@ export default function App() {
             onClick={() => setPgnPreviewOpen(false)}
           >
             <div
-              className="flex max-h-[85vh] w-full max-w-2xl flex-col rounded-xl border border-white/[0.12] bg-[#161920] p-5 shadow-2xl shadow-black/60"
+              className="mobile-modal-fit flex max-h-[85vh] w-full max-w-2xl flex-col rounded-xl border border-white/[0.12] bg-[#161920] p-5 shadow-2xl shadow-black/60 max-md:p-4"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-start justify-between gap-3">
