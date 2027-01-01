@@ -94,4 +94,13 @@ body,
   .max-md\:opacity-100 {
     opacity: 1;
   }
+
+  /* Evita recorte horizontal/vertical del tablero en Practicar con IA en móvil (< 768px) */
+  .mobile-ai-board {
+    width: 100%;
+    max-width: calc(100vw - 1rem);
+    aspect-ratio: 1 / 1;
+    height: auto;
+    flex-shrink: 0;
+  }
 }

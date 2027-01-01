@@ -4052,10 +4052,10 @@ export function TrainView({
   );
 
   return (
-    <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto max-md:overflow-x-hidden lg:grid-cols-[minmax(0,1.62fr)_minmax(340px,1fr)] lg:overflow-hidden">
+    <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto max-md:flex max-md:flex-col max-md:overflow-x-hidden lg:grid-cols-[minmax(0,1.62fr)_minmax(340px,1fr)] lg:overflow-hidden">
       {/* Left: Protagonist Interactive Training Board (no future moves exposed) */}
-      <section className="flex flex-col items-center justify-center gap-3 px-4 py-5 max-md:w-full max-md:px-2.5 max-md:py-3 lg:px-8">
-        <div className="flex w-full max-w-[660px] flex-wrap items-center justify-between gap-2 text-[12.5px]">
+      <section className="flex flex-col items-center justify-center gap-3 px-4 py-5 max-md:w-full max-md:shrink-0 max-md:justify-start max-md:gap-2 max-md:px-2 max-md:py-2 lg:px-8">
+        <div className="flex w-full max-w-[660px] flex-wrap items-center justify-between gap-2 text-[12.5px] max-md:gap-1 max-md:text-[11.5px]">
           <span className="flex items-center gap-2 text-[#9BA3B4]">
             <span>
               Practicas:{' '}
@@ -4099,7 +4099,7 @@ export function TrainView({
               </>
             )}
           </span>
-          <span className="text-[12px] text-[#7C8699]">
+          <span className="text-[12px] text-[#7C8699] max-md:hidden">
             {isWaitingForOpponent ? (
               isAutoOpponentMode ? (
                 <span className="text-[#C9A462]">Respondiendo el rival…</span>
@@ -4134,7 +4134,7 @@ export function TrainView({
           </span>
         </div>
 
-        <div className="relative aspect-square w-full max-w-[min(640px,calc(100vh-225px))] overflow-hidden rounded-[6px] border border-white/[0.12] bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)] max-md:max-w-full">
+        <div className="relative aspect-square w-full max-w-[min(640px,calc(100vh-225px))] overflow-hidden rounded-[6px] border border-white/[0.12] bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)] max-md:h-auto max-md:max-w-[calc(100vw-1rem)] max-md:shrink-0">
           <Chessboard
             options={{
               id: 'train-chessboard',
@@ -4191,6 +4191,150 @@ export function TrainView({
                 </div>
               </div>
             </div>
+          )}
+        </div>
+
+        {/* Mobile-only Sticky Primary Action Bar directly below the board (< 768px) */}
+        <div className="sticky bottom-0 z-20 flex w-full flex-col gap-1.5 rounded-md border border-white/[0.12] bg-[#12151B] px-2.5 py-2 shadow-[0_-10px_28px_-14px_rgba(0,0,0,0.85)] md:hidden">
+          {isComplete ? (
+            <>
+              {activePracticeKind === 'sm2' && sm2DueCards.length > 0 && (() => {
+                const shortCapReached =
+                  sm2ShortCap !== null && sm2ShortCompletedCount >= sm2ShortCap;
+                if (shortCapReached) {
+                  const remainingBatch = sm2DueCards.filter(
+                    (c) => c.key !== activeSm2Card?.key
+                  );
+                  const nextBatch = remainingBatch.length > 0 ? remainingBatch : sm2DueCards;
+                  const nextCap = Math.min(10, nextBatch.length);
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => startSm2Queue(nextBatch, nextCap)}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#C9A462] px-3 py-2 text-[13px] font-semibold text-[#111317]"
+                    >
+                      <Zap className="h-3.5 w-3.5" aria-hidden="true" />
+                      Otra tanda corta ({nextCap})
+                    </button>
+                  );
+                }
+                const nextCandidate =
+                  sm2DueCards.find(
+                    (c) =>
+                      c.key !== activeSm2Card?.key &&
+                      !sm2ShortSeenKeysRef.current.has(c.key)
+                  ) ??
+                  sm2DueCards.find((c) => c.key !== activeSm2Card?.key) ??
+                  sm2DueCards[0];
+                return (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (sm2ShortCap !== null) {
+                        sm2ShortSeenKeysRef.current.add(nextCandidate.key);
+                        setSm2ShortCompletedCount((c) => c + 1);
+                      }
+                      launchSm2Card(nextCandidate);
+                    }}
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#C9A462] px-3 py-2 text-[13px] font-semibold text-[#111317]"
+                  >
+                    <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
+                    {sm2ShortCap !== null
+                      ? `Siguiente (${sm2ShortCompletedCount}/${sm2ShortCap})`
+                      : `Siguiente (${sm2DueCards.length})`}
+                  </button>
+                );
+              })()}
+              {activePracticeKind === 'weak' && weakPoints.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextIdx = (weakQueueIndex + 1) % weakPoints.length;
+                    launchWeakItem(weakPoints[nextIdx], nextIdx);
+                  }}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#D98C5F] px-3 py-2 text-[13px] font-semibold text-[#111317]"
+                >
+                  <Target className="h-3.5 w-3.5" aria-hidden="true" />
+                  Siguiente punto débil
+                </button>
+              )}
+              {isRandomSession && availableBranches.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => startRandomSession(playerSide)}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#C9A462] px-3 py-2 text-[13px] font-semibold text-[#111317]"
+                >
+                  <Shuffle className="h-3.5 w-3.5" aria-hidden="true" />
+                  Siguiente variante
+                </button>
+              )}
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleRepeatLine}
+                  className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-md px-2.5 py-2 text-[12px] ${
+                    isRandomSession || activePracticeKind !== 'normal'
+                      ? 'border border-white/[0.14] bg-[#161920] font-medium text-[#ECEEF2]'
+                      : 'bg-[#C9A462] font-semibold text-[#111317]'
+                  }`}
+                >
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                  Repetir
+                </button>
+                {isRandomSession && activeRandomBranchRef.current && (
+                  <button
+                    type="button"
+                    onClick={handleMarkBranchCompleted}
+                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md border border-[#5FB88A]/35 bg-[#5FB88A]/[0.1] px-2.5 py-2 text-[12px] font-medium text-[#A9DFC1]"
+                  >
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                    Completada
+                  </button>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              {isWaitingForOpponent && !isAutoOpponentMode && (
+                <button
+                  type="button"
+                  onClick={() => handlePlayOpponentMove()}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-md bg-[#C9A462] px-3 py-2.5 text-[13px] font-semibold text-[#111317]"
+                >
+                  <span>Siguiente jugada</span>
+                  <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                </button>
+              )}
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={isWaitingForOpponent || currentTurn !== playerSide}
+                  onClick={handleHint}
+                  className="inline-flex flex-1 items-center justify-center gap-1 rounded-md border border-[#C9A462]/40 bg-[#C9A462]/10 px-2 py-2 text-[12px] font-medium text-[#E8D2A7] disabled:opacity-45"
+                >
+                  <Lightbulb className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>{hintStep === 0 ? 'Pista' : hintStep === 1 ? 'Pista 2/2' : 'Pista'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRepeatLine}
+                  className="inline-flex flex-1 items-center justify-center gap-1 rounded-md border border-white/[0.12] bg-[#161920] px-2 py-2 text-[12px] font-medium text-[#D4D9E4]"
+                >
+                  <RotateCcw className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Repetir</span>
+                </button>
+                {isRandomSession && activeRandomBranchRef.current && (
+                  <button
+                    type="button"
+                    onClick={handleMarkBranchCompleted}
+                    className="inline-flex flex-1 items-center justify-center gap-1 rounded-md border border-[#5FB88A]/35 bg-[#5FB88A]/[0.08] px-2 py-2 text-[12px] font-medium text-[#A9DFC1]"
+                  >
+                    <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>Completada</span>
+                  </button>
+                )}
+              </div>
+            </>
           )}
         </div>
 

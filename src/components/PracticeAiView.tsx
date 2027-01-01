@@ -1237,7 +1237,7 @@ export function PracticeAiView({
 
   return (
     <main
-      className={`grid min-h-0 flex-1 grid-cols-1 overflow-y-auto bg-[#0F1115] max-md:overflow-x-hidden lg:overflow-hidden ${
+      className={`grid min-h-0 flex-1 grid-cols-1 overflow-y-auto bg-[#0F1115] max-md:flex max-md:flex-col max-md:flex-1 max-md:min-h-0 max-md:overflow-y-auto max-md:overflow-x-hidden lg:overflow-hidden ${
         isImmersivePlay
           ? 'lg:grid-cols-1'
           : 'lg:grid-cols-[268px_minmax(0,1fr)_272px] xl:grid-cols-[284px_minmax(0,1fr)_292px]'
@@ -1245,7 +1245,7 @@ export function PracticeAiView({
     >
       {/* Left Sidebar: Setup & Controls */}
       {!isImmersivePlay && (
-      <aside className="flex min-w-0 flex-col gap-5 border-b border-white/[0.08] bg-[#15181E] p-5 max-md:order-3 max-md:w-full lg:min-h-0 lg:overflow-y-auto lg:border-r lg:border-b-0">
+      <aside className="flex min-w-0 flex-col gap-5 border-b border-white/[0.08] bg-[#15181E] p-5 max-md:order-3 max-md:w-full max-md:shrink-0 lg:min-h-0 lg:overflow-y-auto lg:border-r lg:border-b-0">
         <div>
           <div className="flex items-center gap-2 text-[#C9A462]">
             <Bot className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -1502,20 +1502,20 @@ export function PracticeAiView({
 
       {/* Center Column: Interactive Chessboard */}
       <section
-        className={`flex min-h-0 min-w-0 flex-col items-center justify-center px-4 max-md:order-1 max-md:w-full max-md:px-2.5 max-md:py-3 lg:overflow-y-auto ${
+        className={`flex min-h-0 min-w-0 flex-col items-center justify-center px-4 max-md:order-1 max-md:h-auto max-md:w-full max-md:shrink-0 max-md:justify-start max-md:px-2 max-md:py-2 lg:overflow-y-auto ${
           isImmersivePlay ? 'py-3 lg:px-6' : 'py-4 lg:px-6'
         }`}
       >
         <div
-          className={`flex w-full flex-col gap-2.5 max-md:max-w-full ${
+          className={`flex w-full flex-col gap-2.5 max-md:max-w-[calc(100vw-1rem)] ${
             isImmersivePlay
               ? 'max-w-[min(780px,calc(100vh-165px))]'
               : 'max-w-[min(720px,calc(100vh-195px))]'
           }`}
         >
           {/* Status bar above board */}
-          <div className="flex min-h-[28px] flex-wrap items-center justify-between gap-2 text-[12.5px]">
-            <div className="flex flex-wrap items-center gap-2">
+          <div className="flex min-h-[28px] flex-wrap items-center justify-between gap-2 text-[12.5px] max-md:min-w-0 max-md:max-w-full max-md:gap-1.5">
+            <div className="flex flex-wrap items-center gap-2 max-md:min-w-0 max-md:max-w-full">
               {!gameActive ? (
                 <span className="text-[#9BA3B4]">
                   Configura tu partida a la izquierda y pulsa{' '}
@@ -1554,7 +1554,7 @@ export function PracticeAiView({
                           ? 'No hay líneas en el ámbito seleccionado; Stockfish juega libremente.'
                           : 'Posición fuera de las líneas guardadas; Stockfish juega libremente.'
                   }
-                  className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 text-[11px] font-medium ${
+                  className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 text-[11px] font-medium max-md:max-w-full max-md:flex-wrap ${
                     theoryStatus.mode === 'in_theory'
                       ? 'border-[#5FB88A]/40 bg-[#5FB88A]/12 text-[#8ED0AC]'
                       : 'border-white/[0.1] bg-[#191D26] text-[#9BA3B4]'
@@ -1613,12 +1613,12 @@ export function PracticeAiView({
           {/* Theoretical Line Replay Banner */}
           {theoryReplay && replayTheoryAlt && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#5FB88A]/40 bg-[#5FB88A]/[0.09] px-3.5 py-2 text-[12px]">
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2 max-md:min-w-0 max-md:max-w-full">
                 <span className="inline-flex items-center gap-1 rounded border border-[#5FB88A]/45 bg-[#5FB88A]/18 px-1.5 py-0.5 text-[11px] font-semibold text-[#A9DFC1]">
                   <BookOpen className="h-3 w-3" aria-hidden="true" />
                   Línea teórica
                 </span>
-                <span className="truncate font-medium text-[#ECEEF2]">
+                <span className="truncate font-medium text-[#ECEEF2] max-md:max-w-full">
                   {replayTheoryAlt.chapterLabel}
                 </span>
                 {theoryReplay.stepIndex < 0 ? (
@@ -1709,7 +1709,7 @@ export function PracticeAiView({
 
           {/* Chessboard */}
           <div
-            className={`relative mx-auto aspect-square w-full overflow-hidden rounded-[6px] border border-white/[0.12] bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)] max-md:max-w-full ${
+            className={`mobile-ai-board relative mx-auto aspect-square w-full overflow-hidden rounded-[6px] border border-white/[0.12] bg-[#15181E] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)] max-md:aspect-square max-md:h-auto max-md:w-full max-md:max-w-[calc(100vw-1rem)] max-md:shrink-0 ${
               isImmersivePlay
                 ? 'max-w-[min(780px,calc(100vh-165px))]'
                 : 'max-w-[min(720px,calc(100vh-195px))]'
@@ -1927,7 +1927,7 @@ export function PracticeAiView({
 
       {/* Right Panel: Moves & Post-Game Analysis */}
       {!isImmersivePlay && (
-      <aside className="flex min-h-0 min-w-0 flex-col overflow-hidden border-t border-white/[0.08] bg-[#15181E] max-md:order-2 max-md:w-full lg:border-t-0 lg:border-l">
+      <aside className="flex min-h-0 min-w-0 flex-col overflow-hidden border-t border-white/[0.08] bg-[#15181E] max-md:order-2 max-md:w-full max-md:shrink-0 max-md:overflow-visible lg:border-t-0 lg:border-l">
         {/* Move List */}
         <div className="flex max-h-[260px] min-w-0 flex-col border-b border-white/[0.08] lg:max-h-[42%]">
           <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 border-b border-white/[0.06] px-3.5 py-2.5">
