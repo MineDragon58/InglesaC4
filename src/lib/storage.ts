@@ -22,7 +22,7 @@ const IDB_STORE = 'state';
 const IDB_MY_GAMES_STORE = 'my_games';
 const IDB_SM2_STORE = 'sm2';
 const IDB_RECORD_KEY = 'main';
-const MAX_BACKUP_FILE_BYTES = 50 * 1024 * 1024; // 50 MB cap
+const MAX_BACKUP_FILE_BYTES = 250 * 1024 * 1024; // 250 MB cap
 
 export interface BackupMergeStats {
   addedSources: number;
@@ -420,7 +420,7 @@ function normalizeChapterFingerprint(ch: ChapterRecord): string {
  */
 export function parseBackupJson(rawText: string): DatabaseState {
   if (rawText.length > MAX_BACKUP_FILE_BYTES) {
-    throw new Error('El archivo de copia de seguridad supera el tamaño máximo permitido (50 MB).');
+    throw new Error('El archivo de copia de seguridad supera el tamaño máximo permitido (250 MB).');
   }
   const parsed = JSON.parse(rawText) as unknown;
   const normalized = normalizeDatabaseState(parsed);
@@ -470,7 +470,7 @@ export function parseBackupWithMyGames(rawText: string): {
   sm2Records: Record<string, Sm2Record>;
 } {
   if (rawText.length > MAX_BACKUP_FILE_BYTES) {
-    throw new Error('El archivo de copia de seguridad supera el tamaño máximo permitido (50 MB).');
+    throw new Error('El archivo de copia de seguridad supera el tamaño máximo permitido (250 MB).');
   }
   const parsed = JSON.parse(rawText) as unknown;
   const normalized = normalizeDatabaseState(parsed);
