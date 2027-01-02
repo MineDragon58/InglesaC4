@@ -38,6 +38,7 @@ import type {
   ImportedLine,
 } from '../types/database';
 import { createSimpleId } from '../lib/chessUtils';
+import { compareByVolumeAndChapter } from '../lib/studyHelpers';
 import {
   computeExtractionStats,
   convertChapterToPgn,
@@ -325,7 +326,23 @@ export function MarinLibraryView({
       const src = sources.find((s) => s.id === id);
       const list = chapters
         .filter((c) => c.bookId === id)
-        .sort((a, b) => a.startPage - b.startPage || b.updatedAt.localeCompare(a.updatedAt));
+        .slice()
+        .sort((a, b) =>
+          compareByVolumeAndChapter(
+            {
+              volume: a.bookId,
+              chapterLabel: `${a.number} — ${a.title}`,
+              title: a.title,
+              sourceFile: a.sourceFileName,
+            },
+            {
+              volume: b.bookId,
+              chapterLabel: `${b.number} — ${b.title}`,
+              title: b.title,
+              sourceFile: b.sourceFileName,
+            }
+          )
+        );
       return {
         id,
         label: defaultLabels[id].label,
@@ -339,7 +356,23 @@ export function MarinLibraryView({
     for (const book of extraBooks) {
       const list = chapters
         .filter((c) => c.bookId === book.id)
-        .sort((a, b) => a.startPage - b.startPage || b.updatedAt.localeCompare(a.updatedAt));
+        .slice()
+        .sort((a, b) =>
+          compareByVolumeAndChapter(
+            {
+              volume: a.bookId,
+              chapterLabel: `${a.number} — ${a.title}`,
+              title: a.title,
+              sourceFile: a.sourceFileName,
+            },
+            {
+              volume: b.bookId,
+              chapterLabel: `${b.number} — ${b.title}`,
+              title: b.title,
+              sourceFile: b.sourceFileName,
+            }
+          )
+        );
       groups.push({
         id: book.id,
         label: book.shortLabel || book.volume || book.title,

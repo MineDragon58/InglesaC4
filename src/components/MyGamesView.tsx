@@ -961,42 +961,6 @@ export function MyGamesView({
                 </div>
 
                 <div className="flex shrink-0 items-center gap-2 text-[11px] max-md:max-w-full max-md:flex-wrap max-md:gap-1.5">
-                  <div className="inline-flex items-center gap-0.5 rounded-md border border-white/[0.08] bg-[#15181E] p-0.5">
-                    <span className="px-1.5 text-[#6E7788]">Yo:</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void onUpdateGameColor(
-                          activeGame.id,
-                          activeGame.userColor === 'w' ? null : 'w'
-                        )
-                      }
-                      className={`rounded px-1.5 py-0.5 font-medium transition-colors max-md:min-h-[32px] max-md:px-2 ${
-                        activeUserColor === 'w'
-                          ? 'bg-[#C9A462]/25 text-[#F4EBD7]'
-                          : 'text-[#8F98AB] hover:text-[#ECEEF2]'
-                      }`}
-                    >
-                      Blancas
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void onUpdateGameColor(
-                          activeGame.id,
-                          activeGame.userColor === 'b' ? null : 'b'
-                        )
-                      }
-                      className={`rounded px-1.5 py-0.5 font-medium transition-colors max-md:min-h-[32px] max-md:px-2 ${
-                        activeUserColor === 'b'
-                          ? 'bg-[#C9A462]/25 text-[#F4EBD7]'
-                          : 'text-[#8F98AB] hover:text-[#ECEEF2]'
-                      }`}
-                    >
-                      Negras
-                    </button>
-                  </div>
-
                   {confirmDeleteId === activeGame.id ? (
                     <div className="inline-flex items-center gap-1 rounded-md border border-[#E06C75]/35 bg-[#E06C75]/10 px-1.5 py-0.5">
                       <button

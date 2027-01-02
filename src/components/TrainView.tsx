@@ -5,7 +5,6 @@ import {
   AlertCircle,
   AlertTriangle,
   Ban,
-  BarChart3,
   BookOpen,
   CalendarClock,
   Check,
@@ -66,6 +65,7 @@ import {
   BOARD_THEMES,
   MASTERY_OPTIONS,
   buildCompactBreadcrumb,
+  compareByVolumeAndChapter,
   getMasteryMeta,
   rankLinesForReview,
 } from '../lib/studyHelpers';
@@ -656,14 +656,12 @@ export function TrainView({
   const [maxTrainingMoves, setMaxTrainingMoves] = useState<number>(loadSavedMaxTrainingMoves);
   const [dailyCaps, setDailyCaps] = useState(loadSavedDailyCaps);
   const [dailyUsage, setDailyUsage] = useState<Sm2DailyUsage>(loadTodayUsage);
-  const [mainTab, setMainTab] = useState<'train' | 'progress'>('train');
   const [sm2SubTab, setSm2SubTab] = useState<'queue' | 'critical' | 'suspended'>('queue');
   const [onlyDueReviews, setOnlyDueReviews] = useState<boolean>(false);
   const [sm2ShortCap, setSm2ShortCap] = useState<number | null>(null);
   const [sm2ShortCompletedCount, setSm2ShortCompletedCount] = useState<number>(0);
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
   const [sm2ManageOpen, setSm2ManageOpen] = useState<boolean>(false);
-  const [historySort, setHistorySort] = useState<'recent' | 'worst'>('recent');
   const [hiddenBranchesByChapter, setHiddenBranchesByChapter] =
     useState<HiddenBranchesByChapter>(loadHiddenBranches);
   const [hiddenModalOpen, setHiddenModalOpen] = useState<boolean>(false);
@@ -783,16 +781,40 @@ export function TrainView({
   }, [clearTimers]);
 
   const availableChapters = useMemo(() => {
-    if (selectedVolumeId === 'all') return searchIndex.allChapters;
-    return searchIndex.chaptersByVolume.get(selectedVolumeId) ?? [];
+    const raw =
+      selectedVolumeId === 'all'
+        ? searchIndex.allChapters
+        : (searchIndex.chaptersByVolume.get(selectedVolumeId) ?? []);
+    return raw.slice().sort((a, b) =>
+      compareByVolumeAndChapter(
+        { volume: a.volumeId, chapterLabel: a.label, title: a.label },
+        { volume: b.volumeId, chapterLabel: b.label, title: b.label }
+      )
+    );
   }, [searchIndex, selectedVolumeId]);
 
   const availableLines = useMemo(() => {
-    return searchIndex.lines.filter((entry) => {
-      if (selectedVolumeId !== 'all' && entry.volumeId !== selectedVolumeId) return false;
-      if (selectedChapterKey !== 'all' && entry.chapterKey !== selectedChapterKey) return false;
-      return entry.line.rootNodes.length > 0;
-    });
+    return searchIndex.lines
+      .filter((entry) => {
+        if (selectedVolumeId !== 'all' && entry.volumeId !== selectedVolumeId) return false;
+        if (selectedChapterKey !== 'all' && entry.chapterKey !== selectedChapterKey) return false;
+        return entry.line.rootNodes.length > 0;
+      })
+      .slice()
+      .sort((a, b) =>
+        compareByVolumeAndChapter(
+          {
+            volume: a.volumeId,
+            chapterLabel: a.chapterLabel,
+            title: a.eventLabel || a.line.title,
+          },
+          {
+            volume: b.volumeId,
+            chapterLabel: b.chapterLabel,
+            title: b.eventLabel || b.line.title,
+          }
+        )
+      );
   }, [searchIndex.lines, selectedVolumeId, selectedChapterKey]);
 
   // Prune any orphaned line IDs if the visible lines list changes (e.g. after deleting a line)
@@ -1656,7 +1678,6 @@ export function TrainView({
         return;
       }
       setPracticeMode('sm2');
-      setMainTab('train');
     },
     [sm2DueCards, sm2CardStats.allCards, startSm2Queue]
   );
@@ -2805,62 +2826,6 @@ export function TrainView({
             )}
           </div>
 
-          {/* Primary tabs: Entrenar | Progreso e historial */}
-          <div
-            role="tablist"
-            aria-label="Vistas del módulo de entrenamiento"
-            className="flex w-full items-center gap-1 border-b border-white/[0.08]"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mainTab === 'train'}
-              onClick={() => setMainTab('train')}
-              className={`relative inline-flex items-center gap-2 whitespace-nowrap px-4 py-2.5 text-[13.5px] font-semibold transition-colors ${
-                mainTab === 'train'
-                  ? 'text-[#F4EBD7]'
-                  : 'text-[#8F98AB] hover:text-[#ECEEF2]'
-              }`}
-            >
-              <Dumbbell className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>Entrenar</span>
-              {mainTab === 'train' && (
-                <span
-                  aria-hidden="true"
-                  className="absolute inset-x-0 bottom-0 h-[2px] bg-[#C9A462]"
-                />
-              )}
-            </button>
-
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mainTab === 'progress'}
-              onClick={() => setMainTab('progress')}
-              className={`relative inline-flex items-center gap-2 whitespace-nowrap px-4 py-2.5 text-[13.5px] font-semibold transition-colors ${
-                mainTab === 'progress'
-                  ? 'text-[#F4EBD7]'
-                  : 'text-[#8F98AB] hover:text-[#ECEEF2]'
-              }`}
-            >
-              <BarChart3 className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>Progreso e historial</span>
-              {Object.keys(trainingProgress).length > 0 && (
-                <span className="rounded bg-white/[0.07] px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-[#9BA3B4]">
-                  {Object.keys(trainingProgress).length}
-                </span>
-              )}
-              {mainTab === 'progress' && (
-                <span
-                  aria-hidden="true"
-                  className="absolute inset-x-0 bottom-0 h-[2px] bg-[#C9A462]"
-                />
-              )}
-            </button>
-          </div>
-
-          {mainTab === 'train' && (
-          <>
           {/* Training Mode Selector: Repaso normal | Repetición espaciada (SM-2) | Puntos débiles */}
           <div
             role="tablist"
@@ -4021,221 +3986,6 @@ export function TrainView({
               </div>
             )}
           </section>
-          </>
-          )}
-
-          {/* Tab 2: Progreso e historial */}
-          {mainTab === 'progress' && (() => {
-            const todayKey = getLocalDateKey();
-            const newDoneToday = dailyUsage.date === todayKey ? dailyUsage.newDone : 0;
-            const reviewsDoneToday = dailyUsage.date === todayKey ? dailyUsage.reviewsDone : 0;
-            const totalDoneToday = newDoneToday + reviewsDoneToday;
-            const progressEntries = Object.values(trainingProgress);
-            const avgAccuracy =
-              progressEntries.length > 0
-                ? Math.round(
-                    progressEntries.reduce(
-                      (sum, entry) =>
-                        sum +
-                        (typeof entry.lastAccuracy === 'number' && Number.isFinite(entry.lastAccuracy)
-                          ? entry.lastAccuracy
-                          : entry.bestAccuracy),
-                      0
-                    ) / progressEntries.length
-                  )
-                : null;
-            const totalActiveSm2 = sm2CardStats.chapterProgress.reduce(
-              (sum, ch) => sum + ch.unseenCount + ch.learningCount + ch.consolidatedCount,
-              0
-            );
-            const totalConsolidatedSm2 = sm2CardStats.chapterProgress.reduce(
-              (sum, ch) => sum + ch.consolidatedCount,
-              0
-            );
-            const consolidatedPct =
-              totalActiveSm2 > 0 ? Math.round((totalConsolidatedSm2 / totalActiveSm2) * 100) : 0;
-
-            return (
-              <div className="space-y-6">
-                {/* Compact training summary metrics */}
-                <section
-                  aria-label="Resumen de métricas de entrenamiento"
-                  className="grid grid-cols-2 gap-3 sm:grid-cols-4"
-                >
-                  <div className="rounded-lg border border-white/[0.08] bg-[#15181E] p-3.5">
-                    <span className="block text-[11px] font-medium text-[#8F98AB]">
-                      Repasos hoy
-                    </span>
-                    <span className="mt-1 block font-mono text-[22px] font-semibold tabular-nums text-[#ECEEF2]">
-                      {totalDoneToday}
-                    </span>
-                    <span className="mt-0.5 block font-mono text-[10.5px] tabular-nums text-[#7C8699]">
-                      {reviewsDoneToday} repasos · {newDoneToday} nuevas
-                    </span>
-                  </div>
-
-                  <div className="rounded-lg border border-white/[0.08] bg-[#15181E] p-3.5">
-                    <span className="block text-[11px] font-medium text-[#8F98AB]">
-                      Pendientes SM-2
-                    </span>
-                    <span className="mt-1 block font-mono text-[22px] font-semibold tabular-nums text-[#E8C98A]">
-                      {sm2DueCards.length}
-                    </span>
-                    <span className="mt-0.5 block font-mono text-[10.5px] tabular-nums text-[#7C8699]">
-                      {sm2CardStats.dueReviewCards.length} venc. · {sm2CardStats.dueNewCards.length} nuevas
-                    </span>
-                  </div>
-
-                  <div className="rounded-lg border border-white/[0.08] bg-[#15181E] p-3.5">
-                    <span className="block text-[11px] font-medium text-[#8F98AB]">
-                      Precisión media
-                    </span>
-                    <span className="mt-1 block font-mono text-[22px] font-semibold tabular-nums text-[#9ED8B9]">
-                      {avgAccuracy !== null ? `${avgAccuracy}%` : '—'}
-                    </span>
-                    <span className="mt-0.5 block font-mono text-[10.5px] tabular-nums text-[#7C8699]">
-                      {progressEntries.length}{' '}
-                      {progressEntries.length === 1 ? 'línea repasada' : 'líneas repasadas'}
-                    </span>
-                  </div>
-
-                  <div className="rounded-lg border border-white/[0.08] bg-[#15181E] p-3.5">
-                    <span className="block text-[11px] font-medium text-[#8F98AB]">
-                      Dominadas (≥14d)
-                    </span>
-                    <span className="mt-1 block font-mono text-[22px] font-semibold tabular-nums text-[#8ED0AC]">
-                      {consolidatedPct}%
-                    </span>
-                    <span className="mt-0.5 block font-mono text-[10.5px] tabular-nums text-[#7C8699]">
-                      {totalConsolidatedSm2} / {totalActiveSm2} posiciones
-                    </span>
-                  </div>
-                </section>
-
-                {/* Full Historial de repaso */}
-                <section className="space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h2 className="font-serif text-[18px] font-semibold text-[#ECEEF2]">
-                      Historial de repaso
-                    </h2>
-                    {progressEntries.length > 0 && (
-                      <div
-                        role="group"
-                        aria-label="Ordenar historial de repaso"
-                        className="inline-flex items-center gap-0.5 rounded-md border border-white/[0.08] bg-[#15181E] p-0.5 text-[11.5px]"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => setHistorySort('recent')}
-                          aria-pressed={historySort === 'recent'}
-                          className={`rounded-[4px] px-2.5 py-1 font-medium transition-colors ${
-                            historySort === 'recent'
-                              ? 'bg-[#C9A462]/20 text-[#F4EBD7]'
-                              : 'text-[#8F98AB] hover:text-[#ECEEF2]'
-                          }`}
-                        >
-                          Más reciente
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setHistorySort('worst')}
-                          aria-pressed={historySort === 'worst'}
-                          className={`rounded-[4px] px-2.5 py-1 font-medium transition-colors ${
-                            historySort === 'worst'
-                              ? 'bg-[#D98C5F]/20 text-[#F0B896]'
-                              : 'text-[#8F98AB] hover:text-[#ECEEF2]'
-                          }`}
-                        >
-                          Peor resultado
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  {progressEntries.length === 0 ? (
-                    <div className="rounded-lg border border-white/[0.08] bg-[#15181E] px-6 py-10 text-center">
-                      <p className="font-serif text-[16px] text-[#ECEEF2]">
-                        Aún no hay sesiones registradas
-                      </p>
-                      <p className="mt-1 text-[12.5px] text-[#8F98AB]">
-                        Completa tu primera variante en la pestaña «Entrenar» para ver aquí tus resultados y evolución.
-                      </p>
-                    </div>
-                  ) : (
-                    <div className="divide-y divide-white/[0.06] overflow-hidden rounded-lg border border-white/[0.08] bg-[#15181E]">
-                      {progressEntries
-                        .sort((a, b) => {
-                          if (historySort === 'worst') {
-                            const scoreA =
-                              typeof a.lastAccuracy === 'number' && Number.isFinite(a.lastAccuracy)
-                                ? a.lastAccuracy
-                                : a.bestAccuracy;
-                            const scoreB =
-                              typeof b.lastAccuracy === 'number' && Number.isFinite(b.lastAccuracy)
-                                ? b.lastAccuracy
-                                : b.bestAccuracy;
-                            if (scoreA !== scoreB) return scoreA - scoreB;
-                          }
-                          return b.lastPracticedAt.localeCompare(a.lastPracticedAt);
-                        })
-                        .slice(0, 20)
-                        .map((entry) => {
-                          const meta = searchIndex.lines.find((l) => l.line.id === entry.lineId);
-                          if (!meta) return null;
-                          const hasLastAccuracy =
-                            typeof entry.lastAccuracy === 'number' &&
-                            Number.isFinite(entry.lastAccuracy);
-                          return (
-                            <div
-                              key={`${entry.lineId}:${entry.side}`}
-                              className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-[12.5px]"
-                            >
-                              <div className="min-w-0">
-                                <span
-                                  className="font-semibold"
-                                  style={{ color: meta.volumeAccent }}
-                                >
-                                  {meta.volumeLabel}
-                                </span>
-                                <span className="mx-1.5 text-[#4F5666]" aria-hidden="true">·</span>
-                                <span className="text-[#ECEEF2]">{meta.eventLabel}</span>
-                                <span className="ml-2 text-[11.5px] text-[#7C8699]">
-                                  ({entry.side === 'w' ? 'Blancas' : 'Negras'})
-                                </span>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-3.5 text-[12px]">
-                                <span className="font-mono tabular-nums text-[#8ED0AC]">
-                                  Mejor: {entry.bestAccuracy}%
-                                </span>
-                                {hasLastAccuracy && (
-                                  <span
-                                    className={`font-mono tabular-nums ${
-                                      entry.lastAccuracy < 90 ? 'text-[#E3C17F]' : 'text-[#B8C0CF]'
-                                    }`}
-                                  >
-                                    Última: {entry.lastAccuracy}%
-                                  </span>
-                                )}
-                                <span className="text-[#8F98AB]">
-                                  {formatPracticeDate(entry.lastPracticedAt)}
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => startSession(meta.line, entry.side, null, 0)}
-                                  className="rounded border border-white/[0.12] bg-[#1D212A] px-2.5 py-1 text-[11.5px] text-[#ECEEF2] hover:border-[#C9A462]/50"
-                                >
-                                  Repasar
-                                </button>
-                              </div>
-                            </div>
-                          );
-                        })}
-                    </div>
-                  )}
-                </section>
-              </div>
-            );
-          })()}
         </div>
 
         {hiddenModalOpen && (

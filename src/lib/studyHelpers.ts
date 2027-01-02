@@ -227,3 +227,63 @@ export function buildCompactBreadcrumb(
   if (moveLabel) parts.push(moveLabel);
   return parts;
 }
+
+export function extractVolumeOrder(volumeRef: string | undefined | null): number {
+  if (!volumeRef) return Number.POSITIVE_INFINITY;
+  const match = volumeRef.match(/(?:vol(?:umen)?\.?\s*|marin-vol-)(\d+)/i);
+  if (match) return Number.parseInt(match[1], 10);
+  const trailing = volumeRef.match(/(\d+)\s*$/);
+  return trailing ? Number.parseInt(trailing[1], 10) : Number.POSITIVE_INFINITY;
+}
+
+export function extractChapterOrder(label: string | undefined | null): number {
+  if (!label) return Number.POSITIVE_INFINITY;
+  const match = label.match(/\bcap(?:[íi]tulo|\.)?\s*(\d+)/i);
+  if (match) return Number.parseInt(match[1], 10);
+  const leading = label.trim().match(/^(\d+)\b/);
+  if (leading) return Number.parseInt(leading[1], 10);
+  return Number.POSITIVE_INFINITY;
+}
+
+export interface NaturalChapterSortItem {
+  volume?: string | null;
+  chapterLabel?: string | null;
+  title?: string | null;
+  sourceFile?: string | null;
+}
+
+/**
+ * Natural UI-layer comparator:
+ * 1) Volume number ascending (Vol. 1, Vol. 2, Vol. 3...)
+ * 2) Integer extracted from "Cap. <N>" (entries without one go to the end of their volume)
+ * 3) Numeric Spanish tie-breaker on title, then optional source file name
+ */
+export function compareByVolumeAndChapter(
+  a: NaturalChapterSortItem,
+  b: NaturalChapterSortItem
+): number {
+  const volDiff = extractVolumeOrder(a.volume) - extractVolumeOrder(b.volume);
+  if (volDiff !== 0) return volDiff;
+
+  const chA = extractChapterOrder(a.chapterLabel);
+  const chB = extractChapterOrder(b.chapterLabel);
+  if (chA !== chB) return chA - chB;
+
+  const titleA = (a.title || a.chapterLabel || '').trim();
+  const titleB = (b.title || b.chapterLabel || '').trim();
+  const titleCmp = titleA.localeCompare(titleB, 'es', {
+    numeric: true,
+    sensitivity: 'base',
+  });
+  if (titleCmp !== 0) return titleCmp;
+
+  const srcA = (a.sourceFile || '').trim();
+  const srcB = (b.sourceFile || '').trim();
+  if (srcA || srcB) {
+    return srcA.localeCompare(srcB, 'es', {
+      numeric: true,
+      sensitivity: 'base',
+    });
+  }
+  return 0;
+}
